@@ -250,12 +250,12 @@ done
 [[ $(printf 'GET /status\n' | timeout 20 socat -t20 - "UNIX-CONNECT:$own" | jq .limited) == true ]] || fail "does not know that it is limited"
 grep -H . "$group"/{cpu.max,cpu.weight,memory.max,memory.swap.max,memory.oom.group,pids.max,memory.current,pids.current}
 used() { awk '/^usage_usec/{print $2}' "$group/cpu.stat"; }
-before=$(used); bash -c "echo \$\$ > $group/cgroup.procs; exec timeout 6 sh -c 'while :; do :; done'" || true
+before=$(used); bash -c "echo \$\$ > $group/cgroup.procs || exit 1; exec timeout 6 sh -c 'while :; do :; done'" || true
 used=$((($(used) - before) / 1000)); echo "a runaway loop got $used ms of processor time in 6 s"
 ((used > 1500 && used < 3600)) || fail "the processor limit does not work"
 # Something in our group takes all the memory it can get. The kernel ends the whole group.
 others=$(docker ps -q | sort)
-code=0; bash -c "echo \$\$ > $group/cgroup.procs; exec tail /dev/zero" || code=$?
+code=0; bash -c "echo \$\$ > $group/cgroup.procs || exit 1; exec tail /dev/zero" || code=$?
 ((code == 137)) || fail "the memory limit does not work: $code"
 ends_within 5 pgrep -x usagelensd || fail "only a part of Usage Lens was ended"
 [[ $(docker ps -q | sort) == "$others" ]] || fail "something else was ended too"
@@ -268,6 +268,15 @@ for verb in start restart; do
   [[ $(printf 'GET /status\n' | timeout 20 socat -t20 - "UNIX-CONNECT:$own" | jq .limited) == true ]] || fail "not limited after $verb"
 done
 "$rc" stop; kill $other; wait $other || true
+# The array starts before Docker's first container, and meanwhile somebody chooses No.
+[[ -S /var/run/docker.sock ]] || fail "no Docker to wait for, so this would test nothing"
+mkdir "$work/early"; mount --bind "$work/early" /sys/fs/cgroup
+"$rc" start & start=$!
+sleep 1; echo 'SERVICE="disable"' > /boot/config/plugins/usagelens/usagelens.cfg
+"$rc" apply "" || fail "No got lost"
+wait $start || fail "bad exit code"; umount /sys/fs/cgroup
+! pgrep -x usagelensd || fail "started although somebody had chosen No"
+rm /boot/config/plugins/usagelens/usagelens.cfg
 rmdir "$group" /sys/fs/cgroup/usagelens
 sleep 1; for g in /sys/fs/cgroup/usagelens.*; do [[ ! -d $g ]] || rmdir "$g"; done
 # A kernel without these control groups: it starts all the same.

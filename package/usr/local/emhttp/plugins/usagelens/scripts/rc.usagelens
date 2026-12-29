@@ -128,6 +128,10 @@ start() {
     if [[ $1 != patient || ! -S /var/run/docker.sock ]] || limits_exist; then break; fi
     sleep 0.2
   done
+  if disabled; then # meanwhile
+    echo "Usage Lens is disabled in its settings."
+    return 0
+  fi
   if ! grep -q '^fsState="Started"' /var/local/emhttp/var.ini 2>/dev/null; then
     echo "Usage Lens will start with the array."
     return 0
@@ -218,10 +222,10 @@ for fd in "/proc/$$/fd/"*; do
 done
 private_folder || exit 1
 # One at a time: a stop must never overtake a start. The lock is on the folder itself, so
-# there is no lock file. A restart holds it for about 9 seconds at most, and a start for 8, so a stop waits longer than that.
+# there is no lock file. A restart holds it for about 9 seconds at most, and a start for 8, so these wait longer than that.
 exec 9<"$RUN"
 patience=3
-[[ $1 == stop ]] && patience=11
+[[ $1 == stop || $1 == apply ]] && patience=11 # what somebody just decided must not get lost
 if ! flock -w "$patience" 9; then
   if [[ $1 == stop ]]; then stop_without_lock; else echo "Another start or stop is still busy."; fi
   exit 1

@@ -182,3 +182,8 @@ Started: 2026-12-28
 - **Learnings for future iterations:**
   - A fixed name for something shared needs rules about owners, leftovers and races. A random name needs none.
 ---
+## 2026-12-29 - US-021 to US-024 (third review round)
+- Codex: HOLD, all five findings accepted. The worst: a No chosen while the start with the array waited for Docker got lost. Settings are read again after the wait, and `apply` waits as long for the lock as `stop`.
+- **Learnings for future iterations:**
+  - Whatever was checked before a wait must be checked again after it.
+---

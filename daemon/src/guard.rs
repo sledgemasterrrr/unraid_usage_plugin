@@ -63,6 +63,9 @@ struct Signs {
 
 impl Signs {
     fn docker_is_slow(&self, now: Instant) -> bool {
+        if self.blind.is_some() {
+            return true; // for all we know
+        }
         let waiting = self.asked.map(|a| now.saturating_duration_since(a.1));
         self.took.max(waiting.unwrap_or_default()) >= SLOW
     }
@@ -158,9 +161,12 @@ impl Guard {
         self.signs().main = Instant::now();
     }
 
-    /// Call when Docker answered, whoever asked.
-    pub fn docker_answered(&self, docker: Option<DockerId>) {
+    /// Call when Docker answered, whoever asked, with how long it took for its list of containers.
+    pub fn docker_answered(&self, docker: Option<DockerId>, took: Duration) {
         let mut signs = self.signs();
+        if took >= SLOW {
+            signs.took = took; // until the next probe
+        }
         if signs.known.map(|k| k.0) != docker {
             signs.known = docker.map(|id| (id, Instant::now()));
         }
@@ -179,7 +185,7 @@ impl Guard {
                 self.signs().asked = Some((id, began));
                 let answer = client.ask(&Query::Containers);
                 if answer.is_ok() {
-                    self.docker_answered(Some(id));
+                    self.docker_answered(Some(id), began.elapsed());
                 }
                 {
                     let mut signs = self.signs();
@@ -350,6 +356,19 @@ mod tests {
         assert!(signs.docker_is_slow(after(20)));
         signs.took = Duration::from_millis(20);
         assert!(!signs.docker_is_slow(after(20)));
+        signs.blind = Some(start);
+        assert!(signs.docker_is_slow(after(20)));
+        // The other connection notices it too.
+        let guard = Guard::default();
+        guard.docker_answered(Some(ONE), Duration::from_millis(20));
+        assert!(!guard.docker_is_slow());
+        guard.docker_answered(Some(ONE), Duration::from_secs(4));
+        assert!(guard.docker_is_slow());
+        guard.docker_answered(Some(ONE), Duration::from_millis(20));
+        assert!(
+            guard.docker_is_slow(),
+            "only a probe can tell that it is over"
+        );
     }
 
     #[test]

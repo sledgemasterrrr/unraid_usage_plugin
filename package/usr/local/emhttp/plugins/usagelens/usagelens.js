@@ -290,8 +290,8 @@
     }
   }
   const busy = () => document.hidden || root.contains(document.activeElement) && document.activeElement.matches('input, select, [tabindex]');
-  async function start() {
-    if (await poll()) await refresh();
+  function start() {
+    alone(async () => { if (await poll()) await refresh(); });
     let ticks = 0, quiet = 0;
     setInterval(() => {
       if (document.hidden || quiet-- > 0) return;
