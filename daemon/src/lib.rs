@@ -1,6 +1,10 @@
+pub mod broker;
 pub mod diagnose;
 pub mod docker;
+pub mod history;
 pub mod model;
 pub mod sandbox;
+pub mod store;
+pub mod sys;
 pub mod telemetry;
 pub mod unraid;

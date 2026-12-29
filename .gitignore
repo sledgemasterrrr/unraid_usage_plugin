@@ -2,3 +2,11 @@ target/
 dist/
 .DS_Store
 *.swp
+# Third-party skills: see docs/SKILLS.md
+.agents/skills/*
+!.agents/skills/unraid-plugin/
+!.agents/skills/rust-bug-classes/
+.agents/skills/rust-bug-classes/references/
+.claude/skills/*
+!.claude/skills/unraid-plugin
+!.claude/skills/rust-bug-classes
