@@ -23,9 +23,16 @@ Startup order of the daemon `usagelensd`:
      log on stderr, and sockets
 4. If any of these steps fails, the daemon **exits** and does not run unprotected.
 
-Docker: the Docker socket is powerful, so the client can only send requests built from a
-closed enum of `GET` endpoints. Container ids are a validated 64-hex type. There is no
-generic request function and no way to express POST or DELETE.
+Docker: access to the Docker socket is equivalent to admin rights, so the main daemon does not
+have it. Before locking down, `usagelensd` forks a small **broker** process. The broker has no
+capabilities and cannot open any file; its only input is a fixed 33-byte message (an opcode and a
+container id) and its only output is the reply to one of a closed list of `GET` requests. The main
+daemon is not in the `docker` group and `connect` is not on its seccomp list. The honest limit:
+the kernel cannot inspect HTTP, so the broker's roughly 100 lines are trusted code.
+
+What this guarantee covers: user data, containers, and system configuration. The daemon does write
+its own bounded history (two fixed-size files) and log lines. Reading a folder does not update
+its access time because Unraid mounts disks `noatime`.
 
 Suggested fixes are text. They are shown with a copy button and a risk label, and never run.
 Every path or name placed in a command is shell-quoted; control characters are refused.
@@ -68,19 +75,28 @@ Direct I/O (docker.img, `/mnt/<pool>`, `/mnt/diskN`, exclusive shares) is exact,
 container's cgroup `io.stat`, classified by device.
 
 I/O via `/mnt/user` is done by Unraid's `shfs` process, so the kernel charges it to `shfs`, not
-to the container. We measure shfs's real total and apportion it over the containers (and SMB)
-by their unexplained syscall bytes (`rchar`/`wchar` minus direct I/O), capped at the shfs total.
-These numbers are always labelled **estimated**. The remainder is shown as "other / not attributed".
+to the container. Most Unraid containers work this way, so leaving it out would hide the main
+answer. We measure shfs's real total and divide it only among containers that **were seen holding a
+file open under `/mnt/user`** (for writing, when dividing writes), weighted by syscall bytes, never
+exceeding the shfs total or a container's own syscall bytes. SMB is a candidate too. It is kept in a
+separate field, always labelled **estimated**, and never silently added to measured numbers. The
+remainder is shown as "not attributed". It can be switched off, which also drops `CAP_SYS_PTRACE`.
+
+Stacked devices (loop on pool, dm-crypt on md) can report the same bytes twice; layers are never summed.
 
 ## 5. History
 
 In memory: 5-minute points for 48 h, hourly for 90 days, daily for 5 years. Persisted as
 one compressed, checksummed snapshot written alternately to slot A and slot B (pre-opened
-descriptors, no rename or delete needed; a torn write leaves the other slot valid).
-Flushed every 6 h and at shutdown. Default location is the flash config folder; selectable.
+descriptors of preallocated files, so no rename, resize or delete is needed; a torn write leaves
+the other slot valid). The header carries magic, schema, generation, length and checksum. Flushed every 6 h and at shutdown. Default location is the flash config folder; selectable.
 
 "Added" and "removed" = sums of positive and negative changes between samples of the
-combined total. While the mover runs, samples are held so a move is not counted as add + remove.
+combined total: adding and deleting the same amount within one interval cancels out, and the UI says so.
+While the mover runs, samples are held so a move is not counted as add + remove. A disk that
+appears, disappears or changes size contributes no change for that interval.
+
+Memory is bounded: the scan streams, and folds folders under 50 MB into their parent.
 
 ## 6. Diagnostics
 
@@ -89,3 +105,13 @@ writable layer large; path near-miss (`/download` written, `/downloads` mapped);
 really RAM (`/mnt/cache` when no such pool); share name differs only by case; mix of `/mnt/user` and
 `/mnt/diskN`; logs filling docker.img; docker.img nearly full; unused images, volumes, build cache;
 heavy writer to docker.img; appdata living on the array; files stranded off their configured storage.
+
+Each finding is **confirmed** (directly observed) or **suspected** (a pattern). A near-miss path name
+is only confirmed if the container really has data there in its writable layer.
+
+## 7. Who built what
+
+Claude leads and has final say: contract, sandbox and broker, history, scanner, API, web UI,
+packaging, CI. Codex (gpt-6.3-astra): Unraid state parsing, Docker parsing, telemetry and
+attribution, diagnostics rules. Each reviews the other's code adversarially. Smaller models do
+read-only research and non-critical text.

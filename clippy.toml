@@ -1,0 +1,12 @@
+# Compile-time half of the "cannot change anything" rule. The runtime half is sandbox.rs.
+disallowed-methods = [
+  "std::fs::remove_file", "std::fs::remove_dir", "std::fs::remove_dir_all",
+  "std::fs::rename", "std::fs::write", "std::fs::copy", "std::fs::hard_link",
+  "std::fs::create_dir", "std::fs::create_dir_all", "std::fs::set_permissions",
+  "std::fs::File::create", "std::fs::File::create_new", "std::fs::File::set_len",
+  "std::fs::File::set_permissions", "std::fs::File::set_times",
+  "std::fs::OpenOptions::new", "std::fs::File::options",
+  "std::os::unix::fs::symlink", "std::os::unix::fs::chown", "std::os::unix::fs::fchown",
+  "std::os::unix::fs::lchown", "std::process::Command::new",
+]
+disallowed-types = ["std::process::Command", "std::fs::OpenOptions", "std::fs::DirBuilder"]
