@@ -17,7 +17,7 @@
 .ul p { margin: 0; padding: 0; text-align: left; }
 .ul-muted { color: var(--ul-muted); }
 .ul-small { font-size: 12px; }
-.ul-num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ul .ul-num { font-variant-numeric: tabular-nums; white-space: nowrap; }
 
 /* controls */
 .ul button, .ul-btn { all: unset; box-sizing: border-box; cursor: pointer; font: inherit; font-size: 13px; padding: 5px 12px; border: 1px solid var(--ul-line); border-radius: 6px; color: var(--ul-text); }
@@ -45,17 +45,17 @@
 .ul-two { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr)); gap: 28px; }
 .ul-meter { height: 8px; border-radius: 4px; background: var(--ul-wash); overflow: hidden; display: flex; gap: 2px; }
 .ul-meter i { display: block; height: 100%; background: var(--ul-a); }
-.ul-note { padding: 10px 14px; border-radius: 6px; background: var(--ul-wash); }
+.ul p.ul-note { padding: 10px 14px; border-radius: 6px; background: var(--ul-wash); }
 
 /* tables */
 .ul-scroll { overflow-x: auto; }
 .ul table { all: revert; width: 100%; border-collapse: collapse; font-size: 13px; color: inherit; background: none; }
 .ul tr, .ul td, .ul th { background: none; border: 0; height: auto; }
 .ul th { text-align: left; font-weight: 500; font-size: 12px; color: var(--ul-muted); padding: 6px 10px; border-bottom: 1px solid var(--ul-line); white-space: nowrap; text-transform: none; }
-.ul td { padding: 7px 10px; border-bottom: 1px solid var(--ul-line); vertical-align: middle; line-height: 1.45; }
+.ul td { white-space: normal; padding: 7px 10px; border-bottom: 1px solid var(--ul-line); vertical-align: middle; line-height: 1.45; }
 .ul th.ul-r, .ul td.ul-r { text-align: right; }
 .ul tbody tr:hover { background: var(--ul-wash); }
-.ul td.ul-path { overflow-wrap: anywhere; min-width: 220px; }
+.ul td.ul-path { white-space: normal; overflow-wrap: anywhere; min-width: 220px; }
 .ul-bar { height: 6px; border-radius: 0 3px 3px 0; background: var(--ul-a); min-width: 2px; }
 
 /* charts */
