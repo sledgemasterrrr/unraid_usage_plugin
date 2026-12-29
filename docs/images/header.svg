@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 240" role="img" aria-label="Usage Lens for Unraid: see what fills your storage">
+  <rect width="960" height="240" rx="16" fill="#1c1b1b"/>
+  <g fill="#338ced">
+    <rect x="84" y="118" width="16" height="34" rx="3"/>
+    <rect x="108" y="96" width="16" height="56" rx="3"/>
+    <rect x="132" y="76" width="16" height="76" rx="3" fill="#f47230"/>
+    <rect x="156" y="106" width="16" height="46" rx="3"/>
+  </g>
+  <circle cx="128" cy="112" r="68" fill="none" stroke="#f2f2f2" stroke-width="10"/>
+  <path d="M178 162l34 34" stroke="#f2f2f2" stroke-width="16" stroke-linecap="round"/>
+  <g font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+    <text x="262" y="112" font-size="60" font-weight="700" fill="#f2f2f2">Usage Lens</text>
+    <text x="264" y="154" font-size="25" fill="#c9c9c9">See what fills your Unraid storage, and which</text>
+    <text x="264" y="186" font-size="25" fill="#c9c9c9">container did it. It looks, it never touches.</text>
+  </g>
+</svg>
