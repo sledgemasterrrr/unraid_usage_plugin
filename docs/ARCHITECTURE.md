@@ -60,17 +60,19 @@ before disks unmount, so an open directory can never block an array stop. SIGKIL
 | Disk read/write totals | `/proc/diskstats` | 60 s | no |
 | Container I/O | cgroup `io.stat`, `/proc/<pid>/io` | 60 s | no |
 | Container list, mounts | Docker `GET /containers/json` | 60 s | no |
-| Image and log sizes | Docker `/system/df?type=image`, `stat` | 6 h | docker storage only |
-| Writable layers | Docker `/containers/<id>/json?size=1`, `/changes` | 6 h with overlay2, else on demand | docker storage only |
-| Volumes, build cache | Docker `/system/df?type=volume` | on demand | docker storage only |
+| Image and log sizes | Docker `/info`, `/system/df?type=image`, `stat` | 6 h | docker storage only |
+| Writable layers, volumes | Docker `/containers/<id>/json?size=1`, `/changes`, `/system/df?type=volume` | only on request | docker storage only |
 | Folder sizes and big-file index | directory walk of `/mnt/diskN`, pools | daily, scheduled | skips sleeping disks |
 
-Docker measuring rules: with btrfs and ZFS storage, Docker sizes a container by comparing every file
-in it with its image. Asking for all of them at once made a server with 79 containers hang for
-minutes. So nothing is measured in the first 10 minutes, slow or unknown storage drivers are only
-measured on request, always one container at a time, resting as long as it took, and it can be
-stopped. `/system/df` is never called without `type`; the version in its path makes a Docker
-that would ignore `type` refuse instead (older than 25, so Unraid 6.12 shows no image sizes).
+Docker measuring rules: Docker sizes a container by walking its files, and with btrfs and ZFS by
+comparing every file with its image. Asking for all containers at once made a server with 79 of
+them hang for minutes. So containers are only measured on request, one at a time, resting as long
+as each step took. A stop is checked before every step, and a Docker that does not answer ends the
+job, because it may still be busy. Unasked, nothing but the list is read in the first 10 minutes,
+then only image sizes, and only from classic storage drivers, which wrote them down. containerd's
+store would look through every container for them. `/system/df` is never called without `type`;
+the version in its path makes a Docker that would ignore `type` refuse instead (older than 25, so
+Unraid 6.12 shows no image sizes).
 
 Scan rules: idle I/O priority, nice 19, one disk at a time, short pauses, never crosses a
 filesystem, metadata only (never opens a file's contents), counts a hardlinked inode once,

@@ -152,7 +152,7 @@
     const open = path => { state.path = path; refresh(); };
     const crumbs = h('div', { class: 'ul-row' }, link('All shares', () => open('')), names.map((n, i) => [h('span', { class: 'ul-muted' }, '/'), link(n, () => open(names.slice(0, i + 1).join('/')))]));
     const scanned = Object.values(status.scans);
-    if (!scanned.length) return [note('Folders have not been measured yet. The first scan starts by itself shortly after the array starts, or press Scan now.')];
+    if (!scanned.length) return [note('Folders have not been measured yet. The first scan starts by itself about 10 minutes after the array, or press Scan now.')];
     const oldest = Math.min(...scanned.map(x => x.finished)), missing = status.storage.disks.filter(d => !status.scans[d.name]).map(d => d.name);
     const unreadable = Object.keys(status.scans).filter(d => status.scans[d].unreadable > 0);
     const rows = tree.entries.map(e => [e.deeper ? link(e.name, () => open([...names, e.name].join('/'))) : e.name, bar(e.bytes, max), bytes(e.bytes), count(e.files), e.newest ? when(e.newest, 'date') : '', e.disks.map(d => d[0]).join(', ')]);
@@ -215,40 +215,36 @@
       f.fix.length > 0 && h('div', {}, h('b', {}, 'How to fix it'), h('ol', {}, f.fix.map(e => h('li', {}, e)))),
       f.commands.map(c => h('div', {}, h('div', { class: 'ul-row ul-small', style: { marginBottom: '4px' } }, tag(c.risk, RISK[c.risk]), h('span', {}, c.what)), h('div', { class: 'ul-cmd' }, h('code', {}, c.text), copyButton(c.text)))));
   }
-  /* Until this time the answer to a button may still be on its way, so keep looking. */
-  let dockerBusy = 0, dockerTimer = 0;
-  function askDocker(params) {
-    dockerBusy = Date.now() + 15000;
-    act('/docker', params).then(refresh);
-  }
-  const SLOW = 'Your Docker storage (btrfs or ZFS) can only measure a container by comparing all of its files with its image. Usage Lens does one container at a time and rests in between, but Docker and the server can still be slow meanwhile. With many containers this can take an hour or more. You can stop at any time.';
-  const measure = d => () => { if (!d.slow || confirm(SLOW + '\n\nMeasure now?')) askDocker({}); };
-  function waitForDocker() {
+  let dockerTimer = 0;
+  const askDocker = params => act('/docker', params).then(refresh);
+  const HEAVY = 'To measure a container, Docker looks through its files. If Docker keeps its data on btrfs or ZFS, it even compares all of them with the image. Usage Lens does one container at a time and rests in between, but Docker and the server can still be slow meanwhile. With many containers this can take an hour or more. You can stop at any time.\n\nMeasure now?';
+  function waitForDocker(delay) {
     dockerTimer = setTimeout(() => {
       if (state.tab !== 'docker') return;
-      if (document.hidden) waitForDocker(); else refresh();
-    }, 3000);
+      if (document.hidden) waitForDocker(delay); else refresh();
+    }, delay);
   }
   async function docker() {
     const d = await api('/docker');
     clearTimeout(dockerTimer);
-    if (d.measuring || Date.now() < dockerBusy) waitForDocker();
-    const u = d.usage, sum = (list, f) => list.reduce((n, x) => n + (f(x) || 0), 0), logs = Object.values(d.logs).reduce((a, b) => a + b, 0);
-    const parts = u ? [['Images', u.layers_bytes], ['Container data', d.containers.some(c => c.layer_bytes !== null) ? sum(d.containers, c => c.layer_bytes) : null], ['Volumes', d.volumes_measured ? sum(u.volumes, v => v.bytes) : null], ['Build cache', d.volumes_measured ? u.build_cache_bytes : null], ['Logs', logs]] : [];
+    if (d.job !== 'idle') waitForDocker(d.job === 'running' ? 10000 : 3000);
+    const known = d.containers.filter(c => c.layer_bytes !== null), missing = d.containers.length - known.length;
+    const u = d.usage || {}, sum = (list, f) => list.reduce((n, x) => n + (f(x) || 0), 0), logs = Object.values(d.logs).reduce((a, b) => a + b, 0);
+    const parts = [['Images', u.layers_bytes], [known.length && missing ? `Container data (${known.length} of ${d.containers.length} measured)` : 'Container data', known.length ? sum(known, c => c.layer_bytes) : null], ['Volumes', u.volumes ? sum(u.volumes, v => v.bytes) : null], ['Logs', Object.keys(d.logs).length ? logs : null]].map(p => [p[0], p[1] ?? null]);
     const max = largest(parts.map(p => p[1]));
     return [
-      h('div', { class: 'ul-row ul-spread' }, h('span', { class: 'ul-muted' }, d.measuring ? `Measuring containers: ${d.measuring[0]} of ${d.measuring[1]} done` : d.measured ? `Containers measured ${ago(d.measured, status.now)}` : 'Containers not measured yet'),
-        d.measuring ? h('button', { type: 'button', onclick: () => askDocker({ stop: 1 }) }, 'Stop') : h('button', { type: 'button', disabled: !!d.offline, onclick: measure(d) }, 'Measure containers')),
+      h('div', { class: 'ul-row ul-spread' }, h('span', { class: 'ul-muted' }, d.job === 'stopping' ? 'Stopping after this container…' : d.measuring ? `Measuring containers: ${d.measuring[0]} of ${d.measuring[1]} done` : d.job !== 'idle' ? 'Measuring starts…' : d.measured ? `Containers measured ${ago(d.measured, status.now)}` : 'Containers not measured yet'),
+        d.job !== 'idle' ? h('button', { type: 'button', disabled: d.job === 'stopping', onclick: () => askDocker({ stop: 1 }) }, 'Stop') : h('button', { type: 'button', disabled: !!d.offline, onclick: () => confirm(HEAVY) && askDocker({}) }, 'Measure containers')),
       d.offline && note(d.offline),
-      d.slow && !d.measured && !d.measuring && note('Containers are measured only when you ask, because your Docker storage makes that slow. The Containers tab already shows which ones write the most to docker.img.'),
-      d.measure_error && note('The last measurement failed: ', d.measure_error, d.measured ? '. Older sizes are shown.' : ''),
+      !known.length && d.job === 'idle' && !d.offline && note('Containers are measured only when you ask, because that is hard work for Docker. The Containers tab already shows which ones write the most to docker.img.'),
+      d.measure_error && note('Not everything could be measured. ', d.measure_error),
       h('div', { class: 'ul-two' },
         d.fs && section(d.is_image ? 'docker.img' : 'Disk holding Docker', null, h('div', { class: 'ul-tile' }, h('b', {}, `${Math.round((d.fs[0] - d.fs[1]) / d.fs[0] * 100)}% full`), h('div', { class: 'ul-meter' }, h('i', { style: { width: (d.fs[0] - d.fs[1]) / d.fs[0] * 100 + '%' } })), h('span', { class: 'ul-muted ul-small' }, `${bytes(d.fs[0] - d.fs[1])} of ${bytes(d.fs[0])}`))),
-        u && section('What is in it', null, table([{ name: 'Kind' }, { name: '', width: '45%' }, { name: 'Size', right: true }], parts.map(p => [p[0], p[1] === null ? '' : bar(p[1], max), p[1] === null ? 'not measured' : bytes(p[1])])))),
+        section('What is in it', null, table([{ name: 'Kind' }, { name: '', width: '45%' }, { name: 'Size', right: true }], parts.map(p => [p[0], p[1] === null ? '' : bar(p[1], max), p[1] === null ? 'not measured' : bytes(p[1])])))),
       section('Problems and suggestions', null, d.findings.length ? d.findings.map(finding) : note(d.measured ? 'No problems found.' : 'No problems found so far. Some checks need the containers to be measured.'),
         d.findings.length > 0 && h('p', { class: 'ul-muted ul-small' }, 'Usage Lens never runs these commands. Read them first, then run them yourself in the Unraid terminal if you agree.')),
       section('Containers', null, table([{ name: 'Container' }, { name: 'State' }, { name: 'Written inside the container', right: true, title: 'Lives in docker.img and is lost when the container is updated' }, { name: 'Logs', right: true }, { name: 'Folder mappings', path: true }],
-        d.containers.slice().sort((a, b) => (b.layer_bytes || 0) - (a.layer_bytes || 0)).map(c => [c.name, c.running ? 'running' : 'stopped', c.layer_bytes === null ? '' : bytes(c.layer_bytes), bytes(d.logs[c.id] || 0),
+        d.containers.slice().sort((a, b) => (b.layer_bytes || 0) - (a.layer_bytes || 0)).map(c => [c.name, c.running ? 'running' : 'stopped', c.layer_bytes === null ? '' : bytes(c.layer_bytes), c.id in d.logs ? bytes(d.logs[c.id]) : '',
           h('details', {}, h('summary', {}, `${c.mounts.length} ${c.mounts.length === 1 ? 'mapping' : 'mappings'}`), c.mounts.map(m => h('div', { class: 'ul-small' }, `${m.target} → ${m.source || m.kind}${m.writable ? '' : ' (read only)'}`)))])))];
   }
 

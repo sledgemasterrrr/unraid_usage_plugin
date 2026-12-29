@@ -62,7 +62,7 @@ fn ask_docker(query: &Query) -> io::Result<Vec<u8>> {
     let mut reply = Vec::new();
     socket.take(MAX_REPLY + 1).read_to_end(&mut reply)?;
     if reply.len() as u64 > MAX_REPLY {
-        return Err(io::Error::other("reply from Docker is too large"));
+        return Err(io::Error::other(docker::TOO_LARGE));
     }
     Ok(reply)
 }

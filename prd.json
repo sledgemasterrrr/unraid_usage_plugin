@@ -273,11 +273,11 @@
       "title": "Measuring Docker never makes the server hang",
       "description": "As the owner of a server with many containers on btrfs, I want Usage Lens to leave Docker alone unless I ask, so that nothing hangs.",
       "acceptanceCriteria": [
-        "Nothing is measured in the first 10 minutes",
-        "With btrfs, ZFS or an unknown storage driver, containers are measured only on request",
-        "Containers are measured one at a time, with rests, and this can be stopped",
+        "Unasked, only the container list is read in the first 10 minutes, and later only sizes Docker already knows",
+        "Containers are measured only on request, one at a time, with rests",
+        "A stop is never lost, and a Docker that does not answer ends the job",
         "With 79 containers on btrfs, docker ps keeps answering within 2 seconds after the start",
-        "The page says why sizes are missing and warns before a slow measurement",
+        "The page says why sizes are missing and warns before every measurement",
         "Seen in a light and a dark theme",
         "./check.sh passes",
         "CI is green on the commit"

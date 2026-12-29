@@ -142,7 +142,11 @@ pub fn handle(app: &App, request: &str) -> Result<Value, String> {
             Ok(json!(library::list(&scans, p.text("path").unwrap_or(""))))
         }
         ("GET", "/files") => Ok(files(app, &p)),
-        ("GET", "/docker") => Ok(json!(app.state().docker)),
+        ("GET", "/docker") => {
+            let mut out = json!(app.state().docker);
+            out["job"] = app.docker_job().into();
+            Ok(out)
+        }
         ("POST", "/scan") => {
             app.request_scan(p.text("wake") == Some("1"));
             Ok(json!({ "ok": true }))

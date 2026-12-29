@@ -13,7 +13,7 @@
 
 Usage Lens is an Unraid plugin that shows what is using your storage, which containers read and write the most, and which ones save files in the wrong place. It suggests fixes, but it cannot change or delete your files.
 
-> **Early version.** It is tested automatically on Linux with real disks and Docker. Its first run on a real Unraid server showed that measuring many containers at once could make the server hang for a while; since 2026.12.29 that no longer happens by itself. Please report problems under [Issues](https://github.com/sledgemasterrrr/unraid_usage_plugin/issues).
+> **Early version.** It is tested automatically on Linux with real disks and Docker. Its first run on a real Unraid server showed that measuring many containers at once could make the server hang for a while; since 2026.12.29 containers are only measured when you ask. Please report problems under [Issues](https://github.com/sledgemasterrrr/unraid_usage_plugin/issues).
 
 ![Overview page with graphs of space used, data added and removed, and disk traffic](docs/images/overview.png)
 
@@ -90,8 +90,7 @@ One limit to know: like every Unraid plugin, its install and service scripts run
 | Container and disk traffic | every minute | none, the kernel already counts it |
 | Folder sizes | once a day, at a time you choose | file names and sizes, never contents |
 | Image and log sizes | every 6 hours | almost none, Docker already knows them |
-| Container sizes | every 6 hours; with btrfs or ZFS storage only when you ask | the disk that holds Docker, one container at a time, with rests |
-| Volume sizes | only when you ask | the disk that holds Docker |
+| What containers and volumes hold inside Docker | only when you ask | the disk that holds Docker, one container at a time, with rests |
 | Saving history | every 6 hours, and when it stops | none; one small write to the flash drive |
 
 Scans run at the lowest disk priority, wait for parity checks and the mover, and skip sleeping disks. Searches use the last scan, so they do not touch your disks.

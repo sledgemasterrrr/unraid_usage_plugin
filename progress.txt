@@ -92,9 +92,12 @@ Started: 2026-12-28
 ## 2026-12-29 - US-011 (first run on a real server), US-018
 - First run on a real server (Unraid 7.3.2, btrfs docker.img, 79 containers): the lock held and it stopped cleanly, but the web interface hung for minutes.
 - Cause: right at the start we asked Docker for the size of all containers, twice. With btrfs and ZFS, Docker compares every file of a container with its image for that.
-- Now: nothing is measured in the first 10 minutes; slow storage only on request; one container at a time with rests; it can be stopped.
+- Now: containers and volumes are measured only on request, one at a time with rests, and it can be stopped. Image sizes only where Docker already knows them.
+- Codex reviewed the first version (HOLD): containerd counts containers for image sizes, overlay2 is not always quick, a stop could be lost, the new CI test could pass with a broken Docker.
+- Traffic measuring no longer looks at files in user shares, only at how they were opened.
 - Files changed: docker.rs, app.rs, api.rs, usagelens.js, tests/large-docker.sh, ci.yml, docs
 - **Learnings for future iterations:**
   - "Read-only" does not mean harmless. Ask what a request makes *others* do, and test with a server of realistic size.
+  - A failed command inside $(...) in a test helper can look like a very fast answer. Make every probe prove that it worked.
   - Docker ignores parameters it does not know. Put the API version in the path when a parameter keeps a request cheap.
 ---

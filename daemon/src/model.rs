@@ -168,10 +168,11 @@ pub struct VolumeUse {
 /// From `GET /system/df`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct DockerUsage {
-    pub layers_bytes: u64,
+    /// `None` where Docker cannot tell without a lot of work.
+    pub layers_bytes: Option<u64>,
     pub images: Vec<ImageUse>,
-    pub volumes: Vec<VolumeUse>,
-    pub build_cache_bytes: u64,
+    /// `None` until somebody asks for it.
+    pub volumes: Option<Vec<VolumeUse>>,
 }
 
 /// What a container wrote into its own layer, i.e. into docker.img: largest folders first.

@@ -132,7 +132,7 @@ check "folder sizes" '.entries[] | select(.name == "media") | .bytes >= 31457280
 
 step "docker checks"
 ask 'POST /docker' >/dev/null
-wait_for 120 "sizes measured" 'GET /docker' '.measured > 0 and .measuring == false'
+wait_for 120 "sizes measured" 'GET /docker' '.measured > 0 and .job == "idle" and .measure_error == null'
 docker_reply=$(ask 'GET /docker')
 check "lists every container" '[.containers[].name] | contains(["good","lost","ram"])' "$docker_reply"
 wait_for 90 "finds the wrong path" 'GET /docker' '[.findings[] | select(.container == "lost" and .rule == "path-near-miss")] | length == 1'

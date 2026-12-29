@@ -11,14 +11,14 @@ pub enum Query {
     /// One container with its main pid and what it wrote into its own layer. With btrfs and ZFS,
     /// Docker finds that out by comparing every file of the container with its image.
     Measure(ContainerId),
-    /// Docker knows these sizes, so this is cheap.
+    /// What this costs depends on [`ImageSizes`].
     Images,
     /// Docker adds up every file in every volume for this.
     Volumes,
     /// Files changed in a container's own layer. Costs as much as `Measure`.
     Changes(ContainerId),
-    /// Cheap. Used for the storage driver.
-    Inspect(ContainerId),
+    /// How Docker stores its data.
+    Info,
 }
 
 pub const WIRE_LEN: usize = 65;
@@ -32,10 +32,10 @@ impl Query {
             Self::Measure(_) => 2,
             Self::Images => 3,
             Self::Changes(_) => 4,
-            Self::Inspect(_) => 5,
+            Self::Info => 5,
             Self::Volumes => 6,
         };
-        if let Self::Measure(id) | Self::Changes(id) | Self::Inspect(id) = self {
+        if let Self::Measure(id) | Self::Changes(id) = self {
             wire[1..].copy_from_slice(id.as_str().as_bytes());
         }
         wire
@@ -47,10 +47,10 @@ impl Query {
         Some(match wire[0] {
             2 => Self::Measure(id()?),
             4 => Self::Changes(id()?),
-            5 => Self::Inspect(id()?),
             _ if wire[1..].iter().any(|&b| b != 0) => return None,
             1 => Self::Containers,
             3 => Self::Images,
+            5 => Self::Info,
             6 => Self::Volumes,
             _ => return None,
         })
@@ -63,9 +63,9 @@ impl Query {
             // Older versions of Docker ignore `type` and would measure everything at once. The
             // version in the path makes them refuse instead.
             Self::Images => "/v1.44/system/df?type=image".into(),
-            Self::Volumes => "/v1.44/system/df?type=volume&type=build-cache".into(),
+            Self::Volumes => "/v1.44/system/df?type=volume".into(),
             Self::Changes(id) => format!("/containers/{}/changes", id.as_str()),
-            Self::Inspect(id) => format!("/containers/{}/json", id.as_str()),
+            Self::Info => "/info".into(),
         };
         format!("GET {path} HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n")
     }
@@ -220,8 +220,7 @@ pub fn parse_usage(body: &[u8]) -> Result<DockerUsage, String> {
     }
     let layers_bytes = v["ImageUsage"]["TotalSize"]
         .as_u64()
-        .or_else(|| v["LayersSize"].as_u64())
-        .unwrap_or_default();
+        .or_else(|| v["LayersSize"].as_u64());
     // Negative or absent reference counts mean unknown. Never present them as unused.
     let images = items(&v, "ImageUsage", "Images")
         .iter()
@@ -252,19 +251,10 @@ pub fn parse_usage(body: &[u8]) -> Result<DockerUsage, String> {
             })
         })
         .collect();
-    let build_cache_bytes = v["BuildCacheUsage"]["TotalSize"]
-        .as_u64()
-        .unwrap_or_else(|| {
-            items(&v, "BuildCacheUsage", "BuildCache")
-                .iter()
-                .filter_map(|item| item["Size"].as_u64())
-                .fold(0, u64::saturating_add)
-        });
     Ok(DockerUsage {
         layers_bytes,
         images,
-        volumes,
-        build_cache_bytes,
+        volumes: Some(volumes),
     })
 }
 
@@ -286,17 +276,55 @@ pub fn parse_layer_bytes(body: &[u8]) -> Result<Option<u64>, String> {
     Ok(json(body)?["SizeRw"].as_u64())
 }
 
-/// Whether Docker's storage keeps the changes of each container in a folder of its own, so that
-/// measuring them is quick. Anything unknown counts as slow.
-pub fn parse_quick_driver(body: &[u8]) -> Result<bool, String> {
+/// How much work Docker has with [`Query::Images`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageSizes {
+    /// Classic storage: Docker wrote the sizes down when it downloaded the images.
+    Known,
+    /// containerd's store: older versions also look through every container.
+    Counted,
+    /// Every container would be compared with its image, all in one go.
+    TooSlow,
+}
+
+pub fn parse_info(body: &[u8]) -> Result<ImageSizes, String> {
     let v = json(body)?;
-    let name = v["GraphDriver"]["Name"]
-        .as_str()
-        .or_else(|| v["Storage"]["RootFS"]["Snapshot"]["Name"].as_str());
-    Ok(matches!(
-        name,
-        Some("overlay2" | "overlayfs" | "fuse-overlayfs")
-    ))
+    let driver = v["Driver"].as_str();
+    let containerd = array(&v["DriverStatus"])
+        .iter()
+        .any(|pair| pair[0] == "driver-type" && string(&pair[1]).contains("snapshotter"));
+    Ok(match driver {
+        Some("overlayfs") if containerd => ImageSizes::Counted,
+        Some("overlay2" | "btrfs" | "zfs" | "fuse-overlayfs" | "vfs") if !containerd => {
+            ImageSizes::Known
+        }
+        _ => ImageSizes::TooSlow,
+    })
+}
+
+/// Why something could not be measured.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Trouble {
+    /// The container was removed meanwhile.
+    Gone,
+    /// Docker answered, but not with a result.
+    Failed(String),
+    /// Docker did not answer. It may still be busy with the request, so do not add another one.
+    Broken(String),
+}
+
+pub const TOO_LARGE: &str = "the answer from Docker is too large";
+
+impl From<String> for Trouble {
+    fn from(e: String) -> Self {
+        if e.starts_with("Docker HTTP 404:") {
+            Self::Gone
+        } else if e.starts_with("Docker HTTP ") || e == TOO_LARGE {
+            Self::Failed(e)
+        } else {
+            Self::Broken(e)
+        }
+    }
 }
 
 fn safe_path(path: &str) -> bool {
@@ -385,8 +413,8 @@ mod tests {
             Query::Measure(id.clone()),
             Query::Images,
             Query::Volumes,
-            Query::Changes(id.clone()),
-            Query::Inspect(id),
+            Query::Changes(id),
+            Query::Info,
         ] {
             let mut w = q.encode();
             assert_eq!(Query::decode(&w), Some(q.clone()));
@@ -441,27 +469,36 @@ mod tests {
     }
 
     #[test]
-    fn only_drivers_known_to_be_quick_count_as_quick() {
-        for (body, quick) in [
-            (json!({"GraphDriver":{"Name":"overlay2"}}), true),
-            (
-                json!({"Storage":{"RootFS":{"Snapshot":{"Name":"overlayfs"}}}}),
-                true,
-            ),
-            (json!({"GraphDriver":{"Name":"btrfs"}}), false),
-            (json!({"GraphDriver":{"Name":"zfs"}}), false),
-            (json!({"GraphDriver":null}), false),
-            (json!({}), false),
+    fn image_sizes_are_only_asked_for_where_that_is_known_to_be_cheap() {
+        use ImageSizes::{Counted, Known, TooSlow};
+        let classic = json!([["Backing Filesystem", "btrfs"], ["Btrfs", ""]]);
+        let containerd = json!([["driver-type", "io.containerd.snapshotter.v1"]]);
+        for (driver, status, cost) in [
+            ("btrfs", &classic, Known),
+            ("zfs", &json!(null), Known),
+            ("overlay2", &classic, Known),
+            ("overlayfs", &containerd, Counted),
+            ("btrfs", &containerd, TooSlow),
+            ("zfs", &containerd, TooSlow),
+            ("overlayfs", &json!(null), TooSlow),
+            ("something new", &classic, TooSlow),
         ] {
-            assert_eq!(
-                parse_quick_driver(body.to_string().as_bytes()),
-                Ok(quick),
-                "{body}"
-            );
+            let body = json!({"Driver": driver, "DriverStatus": status}).to_string();
+            assert_eq!(parse_info(body.as_bytes()), Ok(cost), "{body}");
         }
+        assert_eq!(parse_info(b"{}"), Ok(TooSlow));
         assert_eq!(parse_layer_bytes(br#"{"SizeRw":5}"#), Ok(Some(5)));
         assert_eq!(parse_layer_bytes(br#"{"SizeRw":-1}"#), Ok(None));
         assert_eq!(parse_layer_bytes(b"{}"), Ok(None));
+    }
+
+    #[test]
+    fn only_silence_from_docker_ends_everything() {
+        let of = |s: &str| Trouble::from(s.to_owned());
+        assert_eq!(of("Docker HTTP 404: No such container"), Trouble::Gone);
+        assert!(matches!(of("Docker HTTP 500: oops"), Trouble::Failed(_)));
+        assert!(matches!(of(TOO_LARGE), Trouble::Failed(_)));
+        assert!(matches!(of("timed out"), Trouble::Broken(_)));
     }
 
     #[test]
@@ -472,11 +509,11 @@ mod tests {
         let new = json!({"ImageUsage":{"TotalSize":42,"Items":images},"VolumeUsage":{"Items":volumes},"BuildCacheUsage":{"TotalSize":7,"Items":null}});
         let d = parse_usage(old.to_string().as_bytes()).unwrap();
         assert_eq!(d, parse_usage(new.to_string().as_bytes()).unwrap());
-        assert_eq!(d.layers_bytes, 42);
-        assert_eq!(d.build_cache_bytes, 7);
+        assert_eq!(d.layers_bytes, Some(42));
         assert_eq!(d.images.len(), 1);
-        assert_eq!(d.volumes.len(), 1);
-        assert_eq!(d.volumes[0].containers, 1);
+        let volumes = d.volumes.unwrap();
+        assert_eq!(volumes.len(), 1);
+        assert_eq!(volumes[0].containers, 1);
     }
 
     #[test]
@@ -510,11 +547,7 @@ mod tests {
                 .map(|b| char::from(b"0123456789abcdef"[usize::from(b % 16)]))
                 .collect();
             let id = ContainerId::parse(&id).unwrap();
-            for query in [
-                Query::Measure(id.clone()),
-                Query::Changes(id.clone()),
-                Query::Inspect(id),
-            ] {
+            for query in [Query::Measure(id.clone()), Query::Changes(id)] {
                 let mut wire = query.encode();
                 assert_eq!(Query::decode(&wire), Some(query));
                 let i = usize::from(rng.next().unwrap()) % WIRE_LEN;

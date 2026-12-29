@@ -9,7 +9,7 @@ fuzz_target!(|data: &[u8]| {
     let _ = parse_usage(&body);
     let _ = parse_pid(&body);
     let _ = parse_layer_bytes(&body);
-    let _ = parse_quick_driver(&body);
+    let _ = parse_info(&body);
     if let Ok(paths) = parse_changes(&body) {
         assert!(summarize_layer(&paths, &mut |p| Some(p.len() as u64)).len() <= 25);
     }
