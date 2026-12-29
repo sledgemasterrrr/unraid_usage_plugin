@@ -195,3 +195,8 @@ Started: 2026-12-28
 ## 2026-12-29 - US-022 (CI)
 - large-docker.sh failed now and then with containerd: since one container has 150,000 files, the first one can take longer than the 10 s the test allowed. Docker answered in 0.25 s meanwhile. The test now waits up to 70 s and says what the measurement waits for.
 ---
+## 2026-12-29 - US-021, US-022, US-023, US-024 (released)
+- Codex approved after five rounds. Published as 2026.12.29b; the download has the right checksum and holds the files of the tag.
+- **Learnings for future iterations:**
+  - Every review round found something that the tests had not. For code that runs as root, go on until a round finds nothing.
+---
