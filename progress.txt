@@ -152,3 +152,9 @@ Started: 2026-12-28
 - Codex: RELEASE. Added: if the process that asks Docker for the guard dies, that ends us too, after 90 s.
 - Not changed: two settings pages applied in the same instant could combine an old Yes with a new time. The result is only that Usage Lens starts.
 ---
+## 2026-12-29 - US-020 (released)
+- Codex approved the last change too. Published as 2026.12.29a.
+- New: `tests/pages.php` runs the settings page and the bridge with stand-ins for Unraid's functions, because only that page can switch Usage Lens on again.
+- **Learnings for future iterations:**
+  - A syntax check does not show that a page works. Whatever a user needs to recover must be run in a test.
+---

@@ -1,0 +1,69 @@
+<?php
+/* Runs the settings page and the bridge with stand-ins for what Unraid provides.
+ * usage: php pages.php WEB_FOLDER EMPTY_FOLDER */
+error_reporting(E_ALL);
+set_error_handler(function (int $level, string $text, string $file, int $line) {
+    throw new ErrorException($text, 0, $level, $file, $line);
+});
+[, $web, $dir] = $argv;
+$body = preg_replace('/^.*?\n---\n/s', '', file_get_contents("$web/UsageLensSettings.page"), 1);
+mkdir("$dir/include");
+$files = ['page.php' => $body];
+foreach (['off.php', 'api.php'] as $name) $files["include/$name"] = file_get_contents("$web/include/$name");
+foreach ($files as $name => $source) {
+    $places = ['/boot/config/plugins/usagelens', '/usr/local/emhttp/plugins/usagelens', '/var/run/usagelens'];
+    file_put_contents("$dir/$name", str_replace($places, $dir, $source));
+}
+
+function parse_plugin_cfg(string $name): array
+{
+    return ['SERVICE' => 'enable', 'SCAN' => 'daily', 'EXCLUDE' => 'a"b'];
+}
+function mk_option($select, $value, $text): string
+{
+    return "<option value='$value'" . ($value == $select ? ' selected' : '') . ">$text</option>";
+}
+function page(string $dir): string
+{
+    clearstatcache();
+    ob_start();
+    include "$dir/page.php";
+    return ob_get_clean();
+}
+function bridge(string $dir): array
+{
+    $code = '$_SERVER["REQUEST_METHOD"] = "GET"; $_GET = ["r" => "/status"]; include $argv[1];';
+    $command = implode(' ', array_map('escapeshellarg', [PHP_BINARY, '-r', $code, '--', "$dir/include/api.php"]));
+    return json_decode(shell_exec($command), true, 9, JSON_THROW_ON_ERROR);
+}
+function check(bool $ok, string $what): void
+{
+    if (!$ok) {
+        echo "FAILED: $what\n";
+        exit(1);
+    }
+}
+
+$note = "$dir/off-switch.txt";
+$line = 'Usage Lens off switch: ';
+foreach ([null, "{$line}0\n", "{$line}4\n", "{$line}1", "{$line}1\nmore", '<script>'] as $text) {
+    if ($text !== null) file_put_contents($note, $text);
+    $html = page($dir);
+    check(!str_contains($html, 'switched itself off because'), 'claims to be off: ' . json_encode($text));
+    check(str_contains($html, "<option value='enable' selected>Yes"), 'does not show Yes');
+    check(str_contains($html, 'name="#arg[2]" value=""'), 'passes a time without a shutdown');
+    check(str_contains($html, 'value="a&quot;b"'), 'does not escape a setting');
+    check(bridge($dir) === ['error' => 'the background service is not running.'], 'wrong answer while stopped');
+}
+foreach (['1' => 'Docker did not answer', '2' => 'it did not respond itself', '3' => 'the server was too busy'] as $digit => $why) {
+    file_put_contents($note, "$line$digit\n");
+    touch($note, 1_790_000_000);
+    $html = page($dir);
+    check(str_contains($html, "\n\n<p><b>Usage Lens switched itself off because $why"), "does not say: $why");
+    check(str_contains($html, "<option value='disable' selected>No"), 'does not show No');
+    check(str_contains($html, 'name="#arg[1]" value="apply"'), 'does not apply');
+    check(str_contains($html, 'name="#arg[2]" value="1790000000"'), 'does not pass the time');
+    check(str_contains($html, "</p>\n\nRun Usage Lens:\n"), 'Unraid would not see the first setting');
+    $answer = bridge($dir);
+    check($answer['off'] === true && str_contains($answer['error'], $why), "the bridge does not say: $why");
+}
