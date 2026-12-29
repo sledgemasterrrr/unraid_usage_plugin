@@ -1,6 +1,6 @@
 (function () {
   'use strict';
-  const { h, bytes, signed, count, when, ago, api, setOffsets, offsetAt, matchTheme, chart, legend } = window.UsageLens;
+  const { h, bytes, signed, count, when, ago, api, setOffsets, offsetAt, matchTheme, oneAtATime, chart, legend } = window.UsageLens;
   const root = document.getElementById('usagelens');
   if (!root) return;
   matchTheme(root);

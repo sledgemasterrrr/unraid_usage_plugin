@@ -167,3 +167,11 @@ Started: 2026-12-28
   - A note that says "off" is also read while the daemon runs. Whoever shows it must know whether it is running.
   - RAM file systems count for the control group of whoever wrote the file, so scans.bin is part of our 512 MB.
 ---
+## 2026-12-29 - US-021 to US-024 (first review round)
+- Codex: HOLD, two blockers. Limits put on a control group that already existed could have ended other programs, and switching on the cpu controller would have changed how the kernel shares the processor between all others. Now: always a new group, only controllers that are on already, and the page says when there is no limit.
+- Not changed: when the daemon cannot be reached, the page still reads the reason from the flash drive.
+- Looking at the page showed that it stayed empty, because of a name missing from an import. No test ran usagelens.js; now one does.
+- **Learnings for future iterations:**
+  - A safeguard that runs as root needs the same suspicion as the thing it guards against: what does it change for others?
+  - `node --check` finds no missing names. Run the page in a test.
+---

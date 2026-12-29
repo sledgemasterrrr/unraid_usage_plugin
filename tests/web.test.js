@@ -105,3 +105,35 @@ test('an answer that never comes is given up', async () => {
   await assert.rejects(load(async () => { throw late; }).api('/status'), /in time/);
   await assert.rejects(load(async () => ({ json: async () => { throw late; } })).api('/status'), /in time/);
 });
+
+/* Runs the page itself, far enough to notice a name that does not exist. */
+for (const file of ['usagelens.js', 'usagelens-tile.js']) {
+  test(`${file} starts, asks once at a time and shows why there is no answer`, async () => {
+    const read = name => fs.readFileSync(path.join(__dirname, '../package/usr/local/emhttp/plugins/usagelens', name), 'utf8');
+    class El extends Node {
+      constructor(tag) { super(tag); this.classList = { add() {}, remove() {}, toggle() {} }; }
+      replaceChildren(...children) { this.children = children; }
+      contains() { return false; }
+    }
+    const root = new El('div'), timers = [];
+    let asked = 0;
+    const window = { csrf_token: 'x', addEventListener() {} };
+    const document = { hidden: false, createElement: t => new El(t), createElementNS: (_, t) => new El(t), getElementById: () => root, addEventListener() {} };
+    const location = { hash: '' }, history = { replaceState() {} };
+    const world = {
+      window, document, location, history, Node, URLSearchParams, AbortSignal, setTimeout: () => 0, clearTimeout() {},
+      getComputedStyle: () => ({ color: 'rgb(0, 0, 0)' }), setInterval: f => timers.push(f),
+      fetch: async () => { asked++; return { json: async () => ({ error: 'Switched off.', off: true }) }; },
+    };
+    for (const name of ['usagelens-lib.js', 'usagelens-charts.js', file]) vm.runInNewContext(read(name), world);
+    const settle = () => new Promise(done => setImmediate(done));
+    await settle();
+    assert.equal(asked, 1);
+    const text = node => typeof node === 'string' ? node : node.children.map(text).join('');
+    assert.match(text(root), /Switched off\./);
+    assert.equal(timers.length, 1);
+    world.fetch = () => { asked++; return new Promise(() => {}); }; // no answer ever
+    timers[0](); timers[0](); await settle(); timers[0](); await settle();
+    assert.equal(asked, 2, 'asked again while a question was open');
+  });
+}
