@@ -6,7 +6,7 @@ DAEMON=/usr/local/sbin/usagelensd
 RUN=/var/run/usagelens
 PIDFILE=$RUN/usagelens.pid
 CONFIG=/boot/config/plugins/usagelens
-OFF=$CONFIG/switched-off.txt # the daemon notes here why it switched itself off
+OFF=$CONFIG/off-switch.txt # the daemon notes here that it switched itself off
 
 # Everything below stays inside a real folder that belongs to root alone, and only replaces
 # files of the kind we make ourselves.
@@ -50,12 +50,15 @@ running() {
   echo "$pid ${stat[19]}"
 }
 
-switched_off() { [[ -f $OFF && $(head -c 30 "$OFF") == "Usage Lens switched itself off" ]]; }
+switched_off() {
+  [[ -f $OFF && ! -L $OFF && $(stat -c '%s' "$OFF") == 25 && $(<"$OFF") =~ ^"Usage Lens off switch: "[1-9]$ ]]
+}
 
-# Somebody pressed Apply in the settings, so what they chose there counts from now on.
+# Somebody pressed Apply in the settings. If the page told them that Usage Lens is switched off, it
+# passes on when that was, and what they chose counts. An older page cannot switch it on again.
 apply() {
   stop || return 1
-  if switched_off; then rm -f "$OFF"; fi
+  if switched_off && [[ $1 == "$(stat -c '%Y' "$OFF")" ]]; then rm -f "$OFF"; fi
   start
 }
 
@@ -65,8 +68,7 @@ start() {
     return 0
   fi
   if switched_off; then
-    head -n 1 "$OFF"
-    echo "To start it again, choose Yes under Settings > Usage Lens."
+    echo "Usage Lens switched itself off. To start it again, open Settings > Usage Lens and choose Yes."
     return 0
   fi
   if [[ -n $(running) ]]; then
@@ -173,6 +175,6 @@ case "$1" in
   start) start ;;
   stop) stop ;;
   restart) stop && start ;;
-  apply) apply ;;
+  apply) apply "${2:-}" ;;
   *) echo "usage: $0 start|stop|restart|apply|status"; exit 1 ;;
 esac

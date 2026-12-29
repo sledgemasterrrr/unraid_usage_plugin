@@ -54,13 +54,18 @@ Lifetime = array lifetime. Started by the `started` event, stopped by `stopping_
 before disks unmount, so an open directory can never block an array stop. SIGKILL is safe.
 
 Guard (`guard.rs`): Docker is asked for its containers every 15 s over a connection of its own, because
-measuring one container may rightly take minutes. If an answer takes 90 s, or our own state stays
-locked that long, or we do not get to run for that long, the daemon saves its history, notes the reason
-in `switched-off.txt` and ends. The file is opened empty before the lock-down; while it holds a reason,
-neither the service script nor the daemon starts, whether after a reboot, an update or an array start.
-Only `rc.usagelens apply`, which the settings page calls, removes it. Docker counts only after its first
-answer, because a starting Docker accepts requests minutes before it answers them. Not covered: slow Unraid
-pages while Docker answers, and work that Docker had already begun when we ended.
+measuring one container may rightly take minutes. If an answer takes 90 s, or our main loop does not come
+round for that long, or we do not get to run at all, the daemon notes the reason in `off-switch.txt`, saves
+its history and ends; each of these steps has a time limit. The file is opened before the lock-down and
+only one character in it ever changes, so there is no half-written note. While it holds a reason, neither
+the service script nor the daemon starts, whether after a reboot, an update or an array start. Only
+`rc.usagelens apply` removes it, and only for a settings page that showed this very shutdown, so an older
+open page cannot switch us on by accident. Each Docker counts only after its first answer, because a
+starting one accepts requests minutes before it answers them; a new socket means a new Docker. When the
+array stops, we stop first (`event/stopping`), so a slow end of Docker is no reason. Not covered: slow
+Unraid pages while Docker answers, work that Docker had already begun when we ended, a flash drive that
+fails at the same moment (we end, but may start again with the array), and a process that the kernel
+itself holds in a hanging disk (it does nothing more, but ends only when the disk answers).
 
 ## 3. Data collection and its cost
 

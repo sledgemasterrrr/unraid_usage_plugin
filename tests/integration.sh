@@ -269,25 +269,24 @@ began=$SECONDS; "$rc" stop
 ((SECONDS - began <= 12)) || fail "stop took $((SECONDS - began)) s"
 ends_within 2 pgrep -x usagelensd || fail "still running after stop"
 
-step "Docker stops answering during a measurement: Usage Lens switches itself off and stays off"
-sock=/var/run/usagelens/usagelens.sock off=/boot/config/plugins/usagelens/switched-off.txt
-"$rc" start; [[ ! -s $off ]] || fail "switched off without a reason"
-wait_for 30 "sees the containers" 'GET /docker' '.containers | length == 3'
-sleep 20 # by now the second connection has had an answer too
-dockerd=$(pidof dockerd); kill -STOP "$dockerd"; began=$SECONDS
-ask 'POST /docker?start=1' >/dev/null
-ends_within 80 pgrep -x usagelensd && { kill -CONT "$dockerd"; fail "gave up after only $((SECONDS - began)) s"; }
-gone=1; ends_within 45 pgrep -x usagelensd || gone=0
-kill -CONT "$dockerd"
-((gone)) || fail "still running after $((SECONDS - began)) s"
-echo "ended after $((SECONDS - began)) s: $(cat $off)"
-grep -qx 'Usage Lens switched itself off because Docker did not answer for 90 seconds.' $off || fail "did not note why"
-for verb in start restart; do "$rc" $verb | tee "$work/verb"; grep -q "To start it again" "$work/verb" || fail "$verb does not say why nothing starts"; done
-! pgrep -x usagelensd || fail "started again by itself"
-"$rc" apply; sleep 1
-[[ $(pgrep -xc usagelensd) == 3 && ! -s $off ]] || fail "could not be started again"
-wait_for 10 "history was saved before the end" 'GET /summary' '.now > 0'
+step "switched off: nothing but a settings page that showed it starts Usage Lens again"
+off=/boot/config/plugins/usagelens/off-switch.txt
+[[ $(cat $off) == "Usage Lens off switch: 0" ]] || fail "unexpected switch: $(cat $off)"
+echo "Usage Lens off switch: 1" > $off
+for verb in start restart apply "apply 123"; do
+  # shellcheck disable=SC2086 # two words
+  "$rc" $verb | tee "$work/verb"; grep -q "switched itself off" "$work/verb" || fail "$verb does not say why nothing starts"
+  ! pgrep -x usagelensd || fail "$verb started it again"
+done
+"$rc" apply "$(stat -c %Y $off)"
+[[ $(pgrep -xc usagelensd) == 3 && $(cat $off) == "Usage Lens off switch: 0" ]] || fail "could not be switched on again"
 "$rc" stop
+for foreign in "Usage Lens off switch: 1 or not" "hello"; do
+  echo "$foreign" > $off
+  ! "$rc" apply "$(stat -c %Y $off)" || fail "started with a file that is not ours"
+  [[ $(cat $off) == "$foreign" ]] || fail "touched a file that is not ours"
+done
+rm $off
 echo hello > /boot/config/plugins/usagelens/history-a.bin
 ! "$rc" start || fail "started on top of a file that is not ours"
 [[ $(cat /boot/config/plugins/usagelens/history-a.bin) == hello ]] || fail "touched a file that is not ours"

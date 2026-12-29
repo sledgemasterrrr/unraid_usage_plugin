@@ -15,7 +15,7 @@ use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SAMPLE_SECS: Time = 60;
@@ -111,6 +111,7 @@ pub struct App {
     pub roots: Roots,
     pub started: Time,
     state: Mutex<State>,
+    alive: Mutex<Instant>,
     /// What needs the disks now: [`PARITY`], [`MOVER`], both or nothing.
     hold: AtomicU8,
     /// 0 = none, 1 = awake disks, 2 = all disks.
@@ -149,6 +150,7 @@ impl App {
                 history,
                 ..State::default()
             }),
+            alive: Mutex::new(Instant::now()),
             hold: AtomicU8::new(0),
             scan_request: AtomicU8::new(0),
             docker_job: AtomicU8::new(IDLE),
@@ -159,9 +161,10 @@ impl App {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Whether anybody could get at the state right now.
-    pub fn is_free(&self) -> bool {
-        !matches!(self.state.try_lock(), Err(TryLockError::WouldBlock))
+    /// When the main loop last came round. It needs the state, the disks and the flash drive for
+    /// that, so it stands still if any of them does.
+    pub fn last_alive(&self) -> Instant {
+        *self.alive.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn request_scan(&self, wake: bool) {
@@ -203,6 +206,7 @@ impl App {
         let mut next_flush = now() + flush_secs;
         let up = Instant::now();
         while !sys::stopping() {
+            *self.alive.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
             let now = now();
             // A clock set backwards must not silence us until it catches up.
             next_sample = next_sample.min(now + SAMPLE_SECS);
@@ -556,7 +560,7 @@ impl App {
     pub fn run_docker(&self, mut client: Client) {
         let mut plan = DockerPlan::new(Instant::now());
         while !sys::stopping() {
-            if !broker::docker_present() {
+            if broker::docker_id().is_none() {
                 self.docker_step(ASKED, IDLE);
                 self.state().docker = DockerState {
                     offline: Some("Docker is not running.".into()),
@@ -1313,16 +1317,6 @@ mod tests {
         let usage = docker.usage.unwrap();
         assert_eq!(usage.layers_bytes, Some(42));
         assert_eq!(usage.volumes.unwrap().len(), 1);
-    }
-
-    #[test]
-    fn a_held_state_is_noticed_without_waiting_for_it() {
-        let app = App::new(Config::default(), Roots::default(), History::default());
-        assert!(app.is_free());
-        let held = app.state();
-        assert!(!app.is_free());
-        drop(held);
-        assert!(app.is_free());
     }
 
     #[test]

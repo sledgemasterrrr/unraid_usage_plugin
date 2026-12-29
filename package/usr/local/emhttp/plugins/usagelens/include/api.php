@@ -30,10 +30,9 @@ if (strlen($line) > 8000) {
 }
 $socket = @stream_socket_client('unix:///var/run/usagelens/usagelens.sock', $errno, $error, 2);
 if ($socket === false) {
-    // Why the service switched itself off, if it did.
-    $note = '/boot/config/plugins/usagelens/switched-off.txt';
-    $off = is_file($note) ? trim((string)file_get_contents($note, false, null, 0, 200)) : '';
-    exit(json_encode($off !== '' ? ['error' => $off, 'off' => true] : ['error' => 'the background service is not running.']));
+    require_once __DIR__ . '/off.php';
+    $off = usagelens_off();
+    exit(json_encode($off ? ['error' => $off[0], 'off' => true] : ['error' => 'the background service is not running.']));
 }
 stream_set_timeout($socket, 15);
 fwrite($socket, $line);

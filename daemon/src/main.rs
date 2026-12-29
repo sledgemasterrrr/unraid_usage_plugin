@@ -86,15 +86,13 @@ fn run() -> Result<(), String> {
     let guard = Guard::default();
     std::thread::scope(|threads| {
         threads.spawn(|| guard.watch(&app, &switch));
-        threads
-            .spawn(|| guard.probe_docker(Client::new(probe), broker::docker_present, guard::PROBE));
+        threads.spawn(|| guard.probe_docker(Client::new(probe), broker::docker_id, guard::PROBE));
         for _ in 0..api::WORKERS {
             threads.spawn(|| api::serve(&app, &listener));
         }
         threads.spawn(|| app.run_scanner(&cache));
         threads.spawn(|| app.run_docker(Client::new(docker)));
         app.run_sampler(store);
-        guard.switch_off(&switch);
         // Other threads may be waiting on a disk or a socket; they hold nothing worth saving.
         std::process::exit(0)
     })

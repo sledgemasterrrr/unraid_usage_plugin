@@ -8,7 +8,6 @@ use crate::sandbox::{self, Role};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
 use std::time::Duration;
 
 const SOCKET: &str = "/var/run/docker.sock";
@@ -96,7 +95,9 @@ impl Client {
     }
 }
 
-/// True if Docker's socket exists, i.e. the service is enabled.
-pub fn docker_present() -> bool {
-    Path::new(SOCKET).exists()
+/// Something if Docker's socket exists, i.e. the service is enabled. Docker makes a new socket
+/// whenever it starts, so another value means another Docker.
+pub fn docker_id() -> Option<(u64, i64, i64)> {
+    let meta = std::fs::metadata(SOCKET).ok()?;
+    Some((meta.ino(), meta.ctime(), meta.ctime_nsec()))
 }

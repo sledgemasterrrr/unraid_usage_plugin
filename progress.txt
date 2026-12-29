@@ -132,3 +132,12 @@ Started: 2026-12-28
   - Docker accepts connections before it answers any. Count its silence only after its first answer, or every slow start is a false alarm.
   - Unraid disables Apply until a field changes. To make "start again" possible, show the setting as it really is: No.
 ---
+## 2026-12-29 - US-020 (first review round)
+- Codex: HOLD, all eight findings accepted. The note is now one character in a file of fixed size (`off-switch.txt`), written before anything else; Apply removes it only for a page that showed this shutdown; a restarted Docker is recognised by its new socket; the main loop has a heartbeat, which replaced the check of the state lock.
+- Usage Lens now stops at `stopping`, before Docker does.
+- The test with a frozen Docker moved to large-docker.sh, where a measurement really runs and unsaved history exists.
+- **Learnings for future iterations:**
+  - A form opened before an event still says what was true then. Let it send what it showed.
+  - Watch the loop that does the work, not a lock it uses.
+  - Changing one byte cannot be interrupted half-way. Prefer that to writing, deleting or recognising texts.
+---

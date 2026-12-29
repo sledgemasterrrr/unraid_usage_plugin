@@ -88,23 +88,39 @@ impl Cache {
     }
 }
 
-/// While this file holds a reason, Usage Lens does not start. The service script removes it when
-/// somebody applies the settings. It is opened empty, so that the lock can stay in place.
+/// Whether Usage Lens may start: "0", or a number that says why not. Only that one character ever
+/// changes, so an interrupted write cannot leave anything half-done. The service script removes
+/// the file when somebody switches Usage Lens on again.
 pub struct OffSwitch(File);
+
+const SWITCH: &[u8; 25] = b"Usage Lens off switch: 0\n";
+const SWITCH_AT: usize = SWITCH.len() - 2;
 
 impl OffSwitch {
     /// Must run before the lock-down.
     pub fn open(path: &Path) -> io::Result<Self> {
         let (file, len) = open_plain(path)?;
-        if len > 0 {
-            return Err(refuse(path, "says that Usage Lens is switched off"));
+        if len == 0 {
+            file.write_all_at(SWITCH, 0)?;
+            file.sync_all()?;
+            return Ok(Self(file));
+        }
+        let mut text = [0; SWITCH.len()];
+        let read = file.read_exact_at(&mut text, 0);
+        let digit = std::mem::replace(&mut text[SWITCH_AT], b'0');
+        if read.is_err() || len != SWITCH.len() as u64 || text != *SWITCH {
+            return Err(refuse(path, "does not look like a Usage Lens file"));
+        }
+        if digit != b'0' {
+            return Err(io::Error::other(
+                "Usage Lens switched itself off. Choose Yes in its settings to start it again",
+            ));
         }
         Ok(Self(file))
     }
 
-    pub fn set(&self, reason: &str) -> io::Result<()> {
-        let text = format!("Usage Lens switched itself off because {reason}.\n");
-        self.0.write_all_at(text.as_bytes(), 0)?;
+    pub fn set(&self, reason: u8) -> io::Result<()> {
+        self.0.write_all_at(&[b'0' + reason], SWITCH_AT as u64)?;
         self.0.sync_all()
     }
 }
@@ -312,13 +328,17 @@ mod tests {
             // Used by every start that went well.
             OffSwitch::open(&path).unwrap();
         }
+        let read = || std::fs::read_to_string(&path).unwrap();
+        assert_eq!(read(), "Usage Lens off switch: 0\n");
         let switch = OffSwitch::open(&path).unwrap();
-        for _ in 0..2 {
-            switch.set("this is a test").unwrap();
-        }
-        let expected = "Usage Lens switched itself off because this is a test.\n";
+        switch.set(2).unwrap();
         assert!(OffSwitch::open(&path).is_err());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        assert_eq!(read(), "Usage Lens off switch: 2\n");
+        for foreign in ["Usage", "Usage Lens off switch: 0\nand more", "hello"] {
+            std::fs::write(&path, foreign).unwrap();
+            assert!(OffSwitch::open(&path).is_err());
+            assert_eq!(read(), foreign);
+        }
         std::fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink("/dev/null", &path).unwrap();
         assert!(OffSwitch::open(&path).is_err());
