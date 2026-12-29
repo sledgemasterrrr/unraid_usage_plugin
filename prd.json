@@ -27,7 +27,7 @@
         "Four starts at once leave one daemon and one broker",
         "Planted links, hard links and folders in /var/run/usagelens are refused and their targets unchanged",
         "A folder the caller had open on a disk is not kept open; both disks unmount after stop",
-        "Stop returns within 12 seconds",
+        "Stop returns within 12 seconds, or 20 if a restart is busy",
         "./check.sh passes",
         "CI is green on the commit"
       ],
@@ -200,7 +200,7 @@
       ],
       "priority": 13,
       "passes": false,
-      "notes": ""
+      "notes": "Refresh in a hidden browser tab was changed but cannot be tested automatically here."
     },
     {
       "id": "US-009",

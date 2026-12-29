@@ -12,7 +12,7 @@ use crate::store::{crc32, Cache, Store};
 use crate::telemetry::Telemetry;
 use crate::{scan, sys, unraid};
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -302,6 +302,7 @@ impl App {
                 let state = self.state();
                 state.storage.disks.iter().map(|d| d.name.clone()).collect()
             };
+            let mut just_scanned = HashSet::new();
             for name in names {
                 let resting = failed.get(&name).is_some_and(|t| t.elapsed() < SCAN_RETRY);
                 if request == 0 && resting {
@@ -312,8 +313,9 @@ impl App {
                     ScanResult::Failed => drop(failed.insert(name, Instant::now())),
                     ScanResult::Done => {
                         failed.remove(&name);
+                        just_scanned.insert(name);
                         self.forget_other_disks();
-                        self.record_growth();
+                        self.record_growth(&just_scanned);
                         self.keep_scans(cache);
                     }
                 }
@@ -326,7 +328,7 @@ impl App {
     fn forget_other_disks(&self) {
         let State { storage, scans, .. } = &mut *self.state();
         scans.retain(|name, scan| {
-            let same = |d: &Disk| d.name == *name && d.devices == scan.devices;
+            let same = |d: &Disk| d.name == *name && d.is_still(scan.identity);
             storage.disks.iter().any(same)
         });
     }
@@ -348,10 +350,11 @@ impl App {
         crc32(&names.flat_map(|n| [n, b"\0"]).collect::<Vec<_>>())
     }
 
-    /// Compare folders over time only when every disk's part is complete and up to date.
+    /// Compare folders over time only when every disk's part is complete and up to date: either
+    /// scanned in this pass, or not changed since. Being "not due yet" is not enough.
     /// Otherwise a folder moved between disks would count twice, and one that could not be
     /// read would look deleted.
-    fn record_growth(&self) {
+    fn record_growth(&self, just_scanned: &HashSet<String>) {
         let (now, rules) = (now(), self.scan_rules());
         let State {
             storage,
@@ -361,7 +364,8 @@ impl App {
         } = &mut *self.state();
         let usable = |d: &Disk| {
             scans.get(&d.name).is_some_and(|scan| {
-                let current = !self.is_due(scan, now) || scan.free.abs_diff(d.free) < UNCHANGED;
+                let unchanged = scan.free.abs_diff(d.free) < UNCHANGED;
+                let current = unchanged || just_scanned.contains(&d.name);
                 current && !scan.incomplete && scan.unreadable == 0 && scan.rules == rules
             })
         };
@@ -429,7 +433,7 @@ impl App {
             return ScanResult::Failed;
         };
         result.free = sys::fs_space(&disk.mount).map_or(0, |s| s.1);
-        result.devices = disk.devices;
+        result.identity = disk.identity;
         result.rules = self.scan_rules();
         self.state().scans.insert(name.to_owned(), Arc::new(result));
         ScanResult::Done
@@ -700,6 +704,110 @@ fn log_bytes(id: &ContainerId) -> u64 {
 mod tests {
     use super::*;
 
+    const GB: u64 = 1 << 30;
+
+    fn disk(name: &str, identity: u32, free: u64) -> Disk {
+        Disk {
+            name: name.into(),
+            kind: DiskKind::Array,
+            mount: format!("/mnt/{name}").into(),
+            fs_type: "xfs".into(),
+            size: 1000 * GB,
+            free,
+            rotational: true,
+            asleep: false,
+            devices: vec!["sdb".into()],
+            identity,
+        }
+    }
+
+    /// A scan that found `media` with this many bytes.
+    fn scan_of(app: &App, disk: &Disk, media: u64) -> Arc<DiskScan> {
+        let folder = scan::Folder {
+            name: "media".into(),
+            bytes: media,
+            ..scan::Folder::default()
+        };
+        Arc::new(DiskScan {
+            root: scan::Folder {
+                bytes: media,
+                children: vec![folder],
+                ..scan::Folder::default()
+            },
+            finished: now(),
+            free: disk.free,
+            identity: disk.identity,
+            rules: app.scan_rules(),
+            ..DiskScan::default()
+        })
+    }
+
+    #[test]
+    fn data_moved_between_disks_is_not_growth() {
+        for schedule in ["", "SCHEDULE=\"manual\""] {
+            let app = App::new(
+                Config::parse(schedule),
+                Roots::default(),
+                History::default(),
+            );
+            let set = |i: usize, disk: Disk, scanned: Option<u64>| {
+                let state = &mut *app.state();
+                if let Some(media) = scanned {
+                    let scan = scan_of(&app, &disk, media);
+                    state.scans.insert(disk.name.clone(), scan);
+                }
+                state.storage.disks.truncate(i);
+                state.storage.disks.push(disk);
+            };
+            let days = || app.state().history.folder_days();
+            // 100 GB went from disk1 to disk2, and only disk2 has been scanned since.
+            app.state().scans.insert(
+                "disk1".into(),
+                scan_of(&app, &disk("disk1", 1, 500 * GB), 100 * GB),
+            );
+            set(0, disk("disk1", 1, 600 * GB), None);
+            set(1, disk("disk2", 2, 400 * GB), Some(100 * GB));
+            app.record_growth(&HashSet::from(["disk2".into()]));
+            assert_eq!(days(), 0, "counted a folder twice");
+            // Once disk1 was scanned too, the picture is complete.
+            app.state().scans.insert(
+                "disk1".into(),
+                scan_of(&app, &disk("disk1", 1, 600 * GB), 0),
+            );
+            app.record_growth(&HashSet::from(["disk1".into()]));
+            assert_eq!(days(), 1);
+        }
+    }
+
+    #[test]
+    fn a_disk_in_use_during_its_own_scan_still_counts() {
+        let app = App::new(Config::default(), Roots::default(), History::default());
+        let scan = scan_of(&app, &disk("disk1", 1, 500 * GB), GB);
+        app.state().scans.insert("disk1".into(), scan);
+        app.state().storage.disks = vec![disk("disk1", 1, 499 * GB)];
+        app.record_growth(&HashSet::from(["disk1".into()]));
+        assert_eq!(app.state().history.folder_days(), 1);
+    }
+
+    #[test]
+    fn a_replaced_disk_loses_the_old_folders() {
+        let app = App::new(Config::default(), Roots::default(), History::default());
+        let scan = scan_of(&app, &disk("disk1", 1, 0), GB);
+        app.state().scans.insert("disk1".into(), scan);
+        // The same disk under another kernel name keeps its results.
+        let mut renamed = disk("disk1", 1, 0);
+        renamed.devices = vec!["sdz".into()];
+        for (now, kept) in [
+            (renamed, 1),
+            (disk("disk1", 0, 0), 1),
+            (disk("disk1", 2, 0), 0),
+        ] {
+            app.state().storage.disks = vec![now];
+            app.forget_other_disks();
+            assert_eq!(app.state().scans.len(), kept);
+        }
+    }
+
     #[test]
     fn host_paths_are_classified_from_the_mount_table() {
         let storage = Storage {
@@ -713,6 +821,7 @@ mod tests {
                 rotational: true,
                 asleep: true,
                 devices: vec![],
+                identity: 0,
             }],
             ..Storage::default()
         };

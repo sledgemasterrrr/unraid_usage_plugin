@@ -45,7 +45,6 @@ fn parse_args() -> Result<Args, String> {
 
 fn run() -> Result<(), String> {
     let args = parse_args()?;
-    sys::drop_inherited_files().map_err(|e| format!("closing inherited files: {e}"))?;
     if args.check {
         return lock_down(Role::Main {
             inspect_processes: true,
@@ -92,6 +91,10 @@ fn run() -> Result<(), String> {
 }
 
 fn main() {
+    // First of all, because even an error message could end up in a file we were handed.
+    if sys::drop_inherited_files().is_err() {
+        std::process::exit(1);
+    }
     if let Err(e) = run() {
         eprintln!("not starting: {e}");
         std::process::exit(1);

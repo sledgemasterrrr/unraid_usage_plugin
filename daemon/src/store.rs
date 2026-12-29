@@ -39,7 +39,8 @@ impl Store {
     pub fn load(&mut self) -> Option<Vec<u8>> {
         let mut found: Vec<(u64, usize, Vec<u8>)> = (0..2)
             .filter_map(|i| {
-                read_slot(&self.slots[i], HISTORY).map(|(generation, data)| (generation, i, data))
+                read_slot(&self.slots[i], HISTORY, SLOT_BYTES)
+                    .map(|(generation, data)| (generation, i, data))
             })
             .collect();
         found.sort_by_key(|(generation, ..)| std::cmp::Reverse(*generation));
@@ -75,7 +76,7 @@ impl Cache {
     }
 
     pub fn load(&self) -> Option<Vec<u8>> {
-        unpack(&read_slot(&self.0, SCANS)?.1)
+        unpack(&read_slot(&self.0, SCANS, MAX_PACKED)?.1)
     }
 
     pub fn save(&self, payload: &[u8]) -> io::Result<()> {
@@ -150,7 +151,7 @@ fn record(magic: [u8; 8], generation: u64, packed: &[u8]) -> Vec<u8> {
     record
 }
 
-fn read_slot(file: &File, magic: [u8; 8]) -> Option<(u64, Vec<u8>)> {
+fn read_slot(file: &File, magic: [u8; 8], max: u64) -> Option<(u64, Vec<u8>)> {
     let mut head = [0; HEADER];
     file.read_exact_at(&mut head, 0).ok()?;
     if head[..8] != magic {
@@ -159,7 +160,7 @@ fn read_slot(file: &File, magic: [u8; 8]) -> Option<(u64, Vec<u8>)> {
     let generation = u64::from_le_bytes(head[8..16].try_into().ok()?);
     let len = u32::from_le_bytes(head[16..20].try_into().ok()?);
     let crc = u32::from_le_bytes(head[20..24].try_into().ok()?);
-    if u64::from(len) + HEADER as u64 > file.metadata().ok()?.len() {
+    if u64::from(len) > max || u64::from(len) + HEADER as u64 > file.metadata().ok()?.len() {
         return None;
     }
     let mut data = vec![0; len as usize];

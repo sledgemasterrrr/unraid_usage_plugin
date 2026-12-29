@@ -126,9 +126,28 @@ fn disks(sections: &[Section], mnt: &Path) -> Vec<Disk> {
             rotational: members.iter().any(|m| m.flag("rotational")),
             asleep: members.iter().any(|m| m.sleeping()),
             devices,
+            identity: identity(&members),
         });
     }
     result
+}
+
+/// Unraid's ids hold model and serial number. Only a checksum is kept, so they go nowhere.
+fn identity(members: &[&Section]) -> u32 {
+    let ids: Vec<&[u8]> = members
+        .iter()
+        .map(|m| match m.get("id") {
+            "" => m.get("device"),
+            id => id,
+        })
+        .filter(|id| !id.is_empty())
+        .flat_map(|id| [id.as_bytes(), b"\0"])
+        .collect();
+    if ids.is_empty() {
+        0
+    } else {
+        crate::store::crc32(&ids).max(1)
+    }
 }
 
 fn shares(sections: &[Section]) -> Vec<Share> {
@@ -235,6 +254,35 @@ fsStatus=Mounted
         assert_eq!(d[1].mount, Path::new("/fixture/disk-odd"));
         assert_eq!(d[1].devices, ["sdb", "nvme0n1", "sdc"]);
         assert!(d[1].asleep && d[1].rotational);
+    }
+
+    #[test]
+    fn a_disk_is_known_by_its_id_not_by_its_kernel_name() {
+        let identity = |fields: &str| {
+            let text = format!("[disk1]\ntype=Data\nfsStatus=Mounted\n{fields}");
+            disks(&parse(text.as_bytes()), Path::new("/mnt"))[0].identity
+        };
+        let first = identity("id=\"WDC_WD100_AAA\"\ndevice=sdb");
+        assert_ne!(first, 0);
+        // Kernel names change between boots.
+        assert_eq!(first, identity("id=\"WDC_WD100_AAA\"\ndevice=sdf"));
+        assert_ne!(first, identity("id=\"WDC_WD100_BBB\"\ndevice=sdb"));
+        // Without an id the kernel name is the next best thing.
+        assert_ne!(identity("device=sdb"), identity("device=sdc"));
+        // A failed disk that parity stands in for has neither.
+        assert_eq!(identity("id=\"\"\ndevice=\"\""), 0);
+    }
+
+    #[test]
+    fn a_pool_is_another_one_when_any_member_changes() {
+        let pool = |second: &str| {
+            let text = format!(
+                "[cache]\ntype=Cache\nfsStatus=Mounted\nid=A\n[cache2]\ntype=Cache\nid={second}"
+            );
+            disks(&parse(text.as_bytes()), Path::new("/mnt"))[0].identity
+        };
+        assert_eq!(pool("B"), pool("B"));
+        assert_ne!(pool("B"), pool("C"));
     }
 
     #[test]

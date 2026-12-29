@@ -29,3 +29,14 @@ Started: 2026-12-28
   - Empty the kernel's caches before measuring reads, or a lookup on disk would go unseen.
   - cargo locks its target folder, so check.sh lints for Linux in target/check to run both at once.
 ---
+## 2026-12-28 - US-012, US-013, US-014, US-015, US-016
+- Third review round by Codex (HOLD, four blockers). All four were first reproduced with a failing test, then fixed.
+- Stop waits up to 10 s for a restart and touches nothing without the lock. Growth needs one complete pass over the disks.
+  Disks are known by Unraid's id. Handed-over files are closed before anything else, arguments included.
+- Files changed: rc.usagelens, main.rs, app.rs, history.rs, unraid.rs, model.rs, scan.rs, store.rs, usagelens.js, tests
+- **Learnings for future iterations:**
+  - "Not due" does not mean "up to date". Ask what changed since, not whether the schedule is satisfied.
+  - Kernel names (sdb) are reused and change between boots. Never use one to recognise a disk.
+  - Two people can hold a lock-free path at once: any clean-up of shared files needs the lock, also in the error path.
+  - Ubuntu's older shellcheck reports SC2317 where newer versions report SC2329.
+---

@@ -858,6 +858,7 @@ mod tests {
                 rotational: false,
                 asleep: false,
                 devices: vec![],
+                identity: 0,
             });
         }
         for (mode, expected) in [("no", 2), ("only", 2), ("yes", 1), ("prefer", 1), ("", 0)] {

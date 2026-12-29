@@ -215,12 +215,18 @@
       f.commands.map(c => h('div', {}, h('div', { class: 'ul-row ul-small', style: { marginBottom: '4px' } }, tag(c.risk, RISK[c.risk]), h('span', {}, c.what)), h('div', { class: 'ul-cmd' }, h('code', {}, c.text), copyButton(c.text)))));
   }
   let remeasure = null, dockerTimer = 0;
+  function waitForDocker() {
+    dockerTimer = setTimeout(() => {
+      if (state.tab !== 'docker') return;
+      if (document.hidden) waitForDocker(); else refresh();
+    }, 3000);
+  }
   async function docker() {
     const d = await api('/docker');
     // Until the answer to "Measure again" is in, keep looking.
     if (d.measured !== (remeasure && remeasure.before) || Date.now() > remeasure.until) remeasure = d.measuring ? remeasure : null;
     clearTimeout(dockerTimer);
-    if (d.measuring || remeasure) dockerTimer = setTimeout(() => { if (state.tab === 'docker' && !document.hidden) refresh(); }, 3000);
+    if (d.measuring || remeasure) waitForDocker();
     const u = d.usage, sum = (list, f) => list.reduce((n, x) => n + (f(x) || 0), 0), logs = Object.values(d.logs).reduce((a, b) => a + b, 0);
     const parts = u ? [['Images', u.layers_bytes], ['Container data', sum(d.containers, c => c.layer_bytes)], ['Volumes', sum(u.volumes, v => v.bytes)], ['Build cache', u.build_cache_bytes], ['Logs', logs]] : [];
     const max = largest(parts.map(p => p[1]));

@@ -104,6 +104,11 @@ Memory is bounded: the scan streams, and folds folders under 50 MB into their pa
 (40 MB of large files, 30 MB of folders) is divided over all disks; if it runs out, the smallest
 entries go first and the page says so.
 
+Disks are recognised by a checksum of Unraid's disk id, not by name or size, so a replacement starts
+with a clean slate. Folder growth is recorded only when every disk was scanned in the same pass or
+has not changed since its scan; otherwise a folder moved between disks would count twice. If that
+is not the case on some day, no growth is recorded for it.
+
 ## 6. Diagnostics
 
 Findings with severity, evidence, plain-language explanation, and suggested fix:
@@ -119,7 +124,8 @@ is only confirmed if the container really has data there in its writable layer.
 
 Each side reviewed the other's code, in rounds. Codex's first review of Claude's half found 25
 problems, three of them in the start-up code that still runs as root; the second found that some
-fixes were incomplete. The tests in `tests/integration.sh` replay the dangerous ones.
+fixes were incomplete; the third found four more. Each now has a test that failed before its fix.
+The tests in `tests/integration.sh` replay the dangerous ones.
 
 Claude leads and has final say: contract, sandbox and broker, history, scanner, API, web UI,
 packaging, CI. Codex (gpt-6.3-astra): Unraid state parsing, Docker parsing, telemetry and

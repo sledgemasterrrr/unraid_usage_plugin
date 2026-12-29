@@ -74,8 +74,8 @@ pub struct DiskScan {
     pub seconds: u64,
     /// The disk's free space right after the scan, to tell later whether it is still valid.
     pub free: u64,
-    /// The devices scanned, to notice another disk under the same name.
-    pub devices: Vec<String>,
+    /// [`Disk::identity`](crate::model::Disk::identity) of what was scanned.
+    pub identity: u32,
     /// Identifies what was left out on request.
     pub rules: u32,
 }
@@ -412,7 +412,7 @@ impl Walk<'_> {
             finished: now + seconds as Time,
             seconds,
             free: 0,
-            devices: Vec::new(),
+            identity: 0,
             rules: 0,
         }
     }

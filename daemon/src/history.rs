@@ -76,6 +76,8 @@ impl Bucket {
 struct Baseline {
     size: u64,
     free: u64,
+    /// [`Disk::identity`]
+    identity: u32,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -174,6 +176,11 @@ impl History {
         self.names.get(id as usize).map_or("?", String::as_str)
     }
 
+    #[cfg(test)]
+    pub fn folder_days(&self) -> usize {
+        self.folders.len()
+    }
+
     /// Start of the newest point, or 0.
     pub fn newest(&self) -> Time {
         self.rings[0].back().map_or(0, |b| b.start)
@@ -216,8 +223,7 @@ impl History {
         }
     }
 
-    /// Compare free space with the last sample. Only disks present both times, with the same
-    /// size, count: a new, replaced or enlarged disk is not "data added".
+    /// Compare free space with the last sample. Only the same disk with the same size counts: a new, replaced or enlarged disk is not "data added".
     pub fn record_space(&mut self, at: Time, offset_at: OffsetAt, disks: &[Disk]) {
         let used = disks.iter().map(|d| d.size.saturating_sub(d.free)).sum();
         // A disk that went away may come back with other contents.
@@ -232,7 +238,8 @@ impl History {
             } else {
                 0
             };
-            let same = last.is_some_and(|b| b.size.abs_diff(disk.size) <= slack);
+            let same = last
+                .is_some_and(|b| b.size.abs_diff(disk.size) <= slack && disk.is_still(b.identity));
             if let (Some(base), true) = (last, same) {
                 if base.free.abs_diff(disk.free) < NOISE {
                     continue;
@@ -245,6 +252,10 @@ impl History {
             let base = Baseline {
                 size: disk.size,
                 free: disk.free,
+                identity: match (disk.identity, last) {
+                    (0, Some(last)) => last.identity,
+                    (known, _) => known,
+                },
             };
             self.baseline.insert(disk.name.clone(), base);
         }
@@ -656,6 +667,7 @@ mod tests {
             rotational: true,
             asleep: false,
             devices: vec![],
+            identity: 0,
         }
     }
 
@@ -712,6 +724,28 @@ mod tests {
         bigger.size *= 2;
         h.record_space(T0 + FINE, UTC, &[bigger, disk("disk2", 500 * GB)]);
         assert_eq!(h.change(all()), Change::default());
+    }
+
+    #[test]
+    fn a_replacement_of_the_same_size_is_not_a_removal() {
+        let with_identity = |identity, used| Disk {
+            identity,
+            ..disk("disk1", used)
+        };
+        let mut h = History::default();
+        h.record_space(T0, UTC, &[with_identity(1, 800 * GB)]);
+        // The change is noticed after a restart too.
+        let mut h = History::decode(&h.encode()).unwrap();
+        h.record_space(T0 + FINE, UTC, &[with_identity(2, GB)]);
+        assert_eq!(h.change(all()), Change::default());
+        // From here on the new disk counts.
+        h.record_space(T0 + 2 * FINE, UTC, &[with_identity(2, 3 * GB)]);
+        assert_eq!(h.change(all()).added, 2 * GB);
+        // A disk that failed has no id for a while, but its contents live on.
+        h.record_space(T0 + 3 * FINE, UTC, &[with_identity(0, 4 * GB)]);
+        assert_eq!(h.change(all()).added, 3 * GB);
+        h.record_space(T0 + 4 * FINE, UTC, &[with_identity(3, GB)]);
+        assert_eq!(h.change(all()).removed, 0);
     }
 
     #[test]

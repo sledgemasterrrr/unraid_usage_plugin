@@ -74,6 +74,17 @@ pub struct Disk {
     /// Kernel names of member devices, e.g. `["sdb"]`. For array disks this is the raw disk;
     /// I/O by containers appears on the matching `mdN` device.
     pub devices: Vec<String>,
+    /// Stands for the physical disks behind this name, from Unraid's ids. 0 = not known now.
+    #[serde(skip)]
+    pub identity: u32,
+}
+
+impl Disk {
+    /// Whether results stored under `identity` belong to this disk. A disk that failed has no id
+    /// while parity stands in for it, but it still has the same contents.
+    pub fn is_still(&self, identity: u32) -> bool {
+        self.identity == 0 || self.identity == identity
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
