@@ -1,30 +1,41 @@
 //! Shared state and the background workers.
 
 use crate::broker::{self, Client};
-use crate::config::Config;
+use crate::config::{Config, Schedule};
 use crate::diagnose::diagnose;
 use crate::docker::{self, Query};
 use crate::history::{History, Range};
 use crate::library::{self, Scans};
 use crate::model::*;
-use crate::store::Store;
+use crate::scan::DiskScan;
+use crate::store::{Cache, Store};
 use crate::telemetry::Telemetry;
 use crate::{scan, sys, unraid};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
-use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SAMPLE_SECS: Time = 60;
 const SPACE_SECS: Time = 300;
 const DOCKER_DETAIL_SECS: Time = 6 * 3600;
+const DOCKER_RETRY_SECS: Time = 600;
 const FINDINGS_SECS: Time = 600;
 /// Look inside a container's own layer only when it is at least this big.
 const INSPECT_LAYER_BYTES: u64 = 200 << 20;
 /// Below this the clock has not been set yet (servers without a battery-backed clock).
-const SANE_CLOCK: Time = 1_700_000_000;
+const SANE_CLOCK: Time = 1_790_000_000;
+/// How long to wait for network time when the clock is far behind the history.
+const CLOCK_WAIT: Duration = Duration::from_secs(3600);
+/// Bits of `App::hold`.
+const PARITY: u8 = 1;
+const MOVER: u8 = 2;
+/// Folders smaller than this are not tracked over time.
+const GROWTH_FLOOR: u64 = 1 << 30;
+/// A disk whose free space moved less than this since its scan still looks the same.
+const UNCHANGED: u64 = 100 << 20;
 const DOCKER_ROOT: &str = "/var/lib/docker";
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -44,7 +55,10 @@ pub struct DockerState {
     pub logs: HashMap<ContainerId, u64>,
     pub layers: HashMap<ContainerId, Vec<LayerEntry>>,
     pub findings: Vec<Finding>,
-    pub error: Option<String>,
+    /// Why Docker cannot be reached.
+    pub offline: Option<String>,
+    /// Why the last measurement failed. Older sizes stay visible.
+    pub measure_error: Option<String>,
     /// When sizes were last measured.
     pub measured: Time,
     pub measuring: bool,
@@ -66,7 +80,7 @@ pub struct App {
     pub roots: Roots,
     pub started: Time,
     state: Mutex<State>,
-    /// 0 = go, 1 = parity, 2 = mover.
+    /// What needs the disks now: [`PARITY`], [`MOVER`], both or nothing.
     hold: AtomicU8,
     /// 0 = none, 1 = awake disks, 2 = all disks.
     scan_request: AtomicU8,
@@ -124,22 +138,32 @@ impl App {
         let mut telemetry = Telemetry::new(self.roots.clone(), self.config.estimate_shares);
         let mut known_free: HashMap<String, (u64, u64)> = HashMap::new();
         let (mut next_sample, mut next_space) = (0, 0);
-        let mut next_flush = now() + self.config.flush_hours * 3600;
+        let flush_secs = self.config.flush_hours * 3600;
+        let mut next_flush = now() + flush_secs;
+        let up = Instant::now();
         while !sys::stopping() {
             let now = now();
             // A clock set backwards must not silence us until it catches up.
             next_sample = next_sample.min(now + SAMPLE_SECS);
             next_space = next_space.min(now + SPACE_SECS);
+            next_flush = next_flush.min(now + flush_secs);
+            // Far behind our own history: more likely an empty clock battery than time travel.
+            let behind = now + 86_400 < self.state().history.newest();
+            if behind && up.elapsed() < CLOCK_WAIT {
+                nap(5);
+                continue;
+            }
             if now >= next_sample && now >= SANE_CLOCK {
                 next_sample = now + SAMPLE_SECS;
                 self.sample(&mut telemetry, now);
-                if now >= next_space && self.hold.load(Relaxed) != 2 {
+                // Half-way through a move, a file exists twice.
+                if now >= next_space && self.hold.load(Relaxed) & MOVER == 0 {
                     next_space = now + SPACE_SECS;
                     self.sample_space(&mut known_free, now);
                 }
             }
             if now >= next_flush {
-                next_flush = now + self.config.flush_hours * 3600;
+                next_flush = now + flush_secs;
                 self.save(&mut store);
             }
             nap(1);
@@ -155,25 +179,29 @@ impl App {
                 return;
             }
         };
-        let hold = if storage.parity_busy {
-            1
-        } else {
-            u8::from(storage.mover_running) * 2
-        };
-        self.hold.store(hold, Relaxed);
+        self.note_hold(&storage);
         let containers = self.state().docker.containers.clone();
         let io = telemetry.sample(now, &containers, &storage);
         let mut state = self.state();
         state.storage = storage;
         state.storage_error = None;
         if let Some(io) = io {
-            state.history.record_io(now, sys::utc_offset(now), &io);
+            state
+                .history
+                .record_io(now - SAMPLE_SECS / 2, &sys::utc_offset, &io);
             state.live = io;
         }
     }
 
+    fn note_hold(&self, storage: &Storage) {
+        let parity = if storage.parity_busy { PARITY } else { 0 };
+        let mover = if storage.mover_running { MOVER } else { 0 };
+        self.hold.store(parity | mover, Relaxed);
+    }
+
     fn sample_space(&self, known: &mut HashMap<String, (u64, u64)>, now: Time) {
         let mut disks = self.state().storage.disks.clone();
+        known.retain(|name, _| disks.iter().any(|d| d.name == *name));
         for disk in &mut disks {
             // Nothing can change on a sleeping disk, so do not even ask.
             let cached = known.get(&disk.name).copied().filter(|_| disk.asleep);
@@ -190,7 +218,7 @@ impl App {
         disks.retain(|d| known.contains_key(&d.name));
         self.state()
             .history
-            .record_space(now, sys::utc_offset(now), &disks);
+            .record_space(now - SAMPLE_SECS / 2, &sys::utc_offset, &disks);
     }
 
     fn save(&self, store: &mut Store) {
@@ -214,7 +242,30 @@ impl App {
 
     // ------------------------------------------------------------ scanning
 
-    pub fn run_scanner(&self) {
+    /// Scans survive a restart of this service, but not a reboot.
+    pub fn restore_scans(&self, cache: &Cache) {
+        let scans = cache
+            .load()
+            .and_then(|b| postcard::from_bytes::<BTreeMap<String, DiskScan>>(&b).ok());
+        self.state().scans = scans
+            .into_iter()
+            .flatten()
+            .map(|(disk, scan)| (disk, Arc::new(scan)))
+            .collect();
+    }
+
+    fn keep_scans(&self, cache: &Cache) {
+        let scans = self.state().scans.clone();
+        let plain: BTreeMap<&String, &DiskScan> = scans.iter().map(|(k, v)| (k, &**v)).collect();
+        let result = postcard::to_allocvec(&plain)
+            .map_err(|e| e.to_string())
+            .and_then(|b| cache.save(&b).map_err(|e| e.to_string()));
+        if let Err(e) = result {
+            eprintln!("could not keep scan results: {e}");
+        }
+    }
+
+    pub fn run_scanner(&self, cache: &Cache) {
         sys::lowest_priority();
         // Right after boot everything is starting up: stay out of the way.
         let uptime = std::fs::read_to_string(self.roots.proc.join("uptime")).unwrap_or_default();
@@ -223,40 +274,64 @@ impl App {
             .next()
             .and_then(|s| s.parse().ok())
             .unwrap_or(0.0);
-        let start = now() + if uptime < 1800.0 { 600 } else { 10 };
-        let mut tried: HashMap<String, Time> = HashMap::new();
+        let wait = Duration::from_secs(if uptime < 1800.0 { 600 } else { 10 });
+        let up = Instant::now();
         while !sys::stopping() {
             nap(5);
             let request = self.scan_request.swap(0, Relaxed);
-            if request == 0 && now() < start {
+            if request == 0 && up.elapsed() < wait {
                 continue;
             }
-            for disk in self.disks_to_scan(request, &tried) {
-                if sys::stopping() {
-                    return;
+            let names: Vec<String> = {
+                let state = self.state();
+                state.storage.disks.iter().map(|d| d.name.clone()).collect()
+            };
+            for name in names {
+                if self.scan_disk(&name, request) {
+                    self.keep_scans(cache);
                 }
-                tried.insert(disk.name.clone(), now());
-                self.scan_disk(&disk);
             }
+            self.state().scan = ScanStatus::default();
         }
     }
 
-    fn disks_to_scan(&self, request: u8, tried: &HashMap<String, Time>) -> Vec<Disk> {
-        let now = now();
-        let state = self.state();
-        let due = |disk: &&Disk| {
-            let may_touch = !disk.asleep || self.config.wake_disks || request == 2;
-            let time = tried.get(&disk.name).map_or(Some(0), |last| {
-                self.config.next_scan(*last, sys::utc_offset(now))
-            });
-            let first_by_hand =
-                self.config.schedule == crate::config::Schedule::Manual && request == 0;
-            may_touch && !first_by_hand && (request > 0 || time.is_some_and(|t| now >= t))
-        };
-        state.storage.disks.iter().filter(due).cloned().collect()
+    /// Whether this disk may be read now. Decided from Unraid's current state each time, because
+    /// a scan of the disk before it may have taken hours.
+    fn may_read(&self, name: &str, wake: bool) -> Option<Disk> {
+        let storage = unraid::read_storage(&self.roots).ok()?;
+        self.note_hold(&storage);
+        let disk = storage.disks.into_iter().find(|d| d.name == name)?;
+        (storage.array_started && (wake || !disk.asleep)).then_some(disk)
     }
 
-    fn scan_disk(&self, disk: &Disk) {
+    fn is_due(&self, scan: &DiskScan, now: Time) -> bool {
+        let last = scan.finished.min(now); // the clock may have been set back
+        let next = self.config.next_scan(last, sys::utc_offset(now));
+        next.is_some_and(|t| now >= t)
+    }
+
+    /// Scan one disk if it is due or asked for. True if there are new results.
+    fn scan_disk(&self, name: &str, request: u8) -> bool {
+        let wake = self.config.wake_disks || request == 2;
+        let automatic = self.config.schedule != Schedule::Manual;
+        let last = self.state().scans.get(name).cloned();
+        let due = last.map_or(automatic, |scan| self.is_due(&scan, now()));
+        if request == 0 && !due {
+            return false;
+        }
+        let Some(mut disk) = self.may_read(name, wake) else {
+            return false;
+        };
+        // Wait here first: after a long wait the disk may be asleep, or another disk.
+        if self.hold.load(Relaxed) != 0 {
+            if !self.wait_for_quiet(name, &scan::Progress::default(), wake) {
+                return false;
+            }
+            match self.may_read(name, wake) {
+                Some(fresh) => disk = fresh,
+                None => return false,
+            }
+        }
         let mounts =
             std::fs::read_to_string(self.roots.proc.join("self/mountinfo")).unwrap_or_default();
         // If the disk is not mounted, its path is an empty folder in RAM.
@@ -265,52 +340,71 @@ impl App {
             .filter_map(scan::parse_mount)
             .any(|(point, ..)| point == disk.mount)
         {
-            return;
+            return false;
         }
         let options = scan::Options {
             min_file: self.config.min_file_mb << 20,
             exclude: &self.config.exclude,
             foreign_mounts: &scan::foreign_mounts(&mounts, &disk.mount),
             rest_percent: self.config.rest_percent,
+            limits: scan::Limits::for_disks(self.state().storage.disks.len()),
         };
-        let mut gate = |progress: &scan::Progress| self.wait_for_quiet(&disk.name, progress);
-        let result = scan::scan(&disk.mount, now(), &options, &mut gate);
+        let mut gate = |progress: &scan::Progress| self.wait_for_quiet(name, progress, wake);
+        let Some(mut result) = scan::scan(&disk.mount, now(), &options, &mut gate) else {
+            return false;
+        };
+        result.free = sys::fs_space(&disk.mount).map_or(0, |s| s.1);
         let mut state = self.state();
-        state.scan = ScanStatus::default();
-        let Some(result) = result else { return };
-        state.scans.insert(disk.name.clone(), result);
-        // Forget disks that no longer exist, and record growth only from complete pictures.
-        let names: Vec<String> = state.storage.disks.iter().map(|d| d.name.clone()).collect();
-        state.scans.retain(|name, _| names.contains(name));
-        if names.iter().all(|n| state.scans.contains_key(n)) {
-            let now = now();
-            let sizes = library::folder_sizes(&state.scans, 1 << 30);
+        state.scans.insert(name.to_owned(), Arc::new(result));
+        // Forget disks that no longer exist.
+        let State { storage, scans, .. } = &mut *state;
+        scans.retain(|name, _| storage.disks.iter().any(|d| d.name == *name));
+        // Compare folders over time only when every disk's part is up to date. Otherwise a
+        // folder moved from one disk to another would be counted twice, or not at all.
+        let now = now();
+        let current = |d: &Disk| {
+            scans.get(&d.name).is_some_and(|scan| {
+                !self.is_due(scan, now) || scan.free.abs_diff(d.free) < UNCHANGED
+            })
+        };
+        if storage.disks.iter().all(current) {
+            let sizes = library::folder_sizes(scans, GROWTH_FLOOR);
             state
                 .history
-                .record_folders(now, sys::utc_offset(now), sizes);
+                .record_folders(now, &sys::utc_offset, sizes, GROWTH_FLOOR);
         }
+        true
     }
 
-    /// Between folders: report progress and wait while parity check or mover needs the disks.
-    fn wait_for_quiet(&self, disk: &str, progress: &scan::Progress) -> bool {
+    /// During a scan: report progress, and wait while a parity check or the mover needs the
+    /// disks. `false` ends the scan: we are stopping, or the disk went to sleep meanwhile.
+    fn wait_for_quiet(&self, name: &str, progress: &scan::Progress, wake: bool) -> bool {
         loop {
-            let waiting = match self.hold.load(Relaxed) {
-                0 => None,
-                1 => Some("parity check"),
-                _ => Some("mover"),
-            };
-            self.state().scan = ScanStatus {
-                disk: Some(disk.to_owned()),
-                progress: *progress,
-                waiting,
-            };
             if sys::stopping() {
                 return false;
             }
-            if waiting.is_none() {
+            let hold = self.hold.load(Relaxed);
+            let waiting = match hold {
+                0 => None,
+                h if h & PARITY != 0 => Some("parity check"),
+                _ => Some("mover"),
+            };
+            {
+                let mut state = self.state();
+                state.scan = ScanStatus {
+                    disk: Some(name.to_owned()),
+                    progress: *progress,
+                    waiting,
+                };
+                let asleep = |d: &Disk| d.name == name && d.asleep;
+                if !wake && state.storage.disks.iter().any(asleep) {
+                    return false;
+                }
+            }
+            if hold == 0 {
                 return true;
             }
-            std::thread::sleep(Duration::from_secs(2));
+            std::thread::sleep(Duration::from_secs(1));
         }
     }
 
@@ -321,7 +415,7 @@ impl App {
         while !sys::stopping() {
             if !broker::docker_present() {
                 self.state().docker = DockerState {
-                    error: Some("Docker is not running".into()),
+                    offline: Some("Docker is not running.".into()),
                     ..DockerState::default()
                 };
                 next_detail = 0;
@@ -330,18 +424,25 @@ impl App {
             }
             let now = now();
             let asked = self.docker_request.swap(false, Relaxed);
-            let result = if asked || now >= next_detail {
-                next_detail = now + DOCKER_DETAIL_SECS;
-                next_findings = 0;
+            // As above: a clock set backwards must not silence us.
+            next_detail = next_detail.min(now + DOCKER_DETAIL_SECS);
+            next_findings = next_findings.min(now + FINDINGS_SECS);
+            let listed = self.list_containers(&mut client);
+            let reachable = listed.is_ok();
+            self.state().docker.offline = listed.err();
+            if reachable && (asked || now >= next_detail) {
                 self.state().docker.measuring = true;
-                self.measure_docker(&mut client)
-            } else {
-                self.list_containers(&mut client)
-            };
-            {
+                let result = self.measure_docker(&mut client);
+                next_findings = 0;
+                next_detail = now
+                    + if result.is_ok() {
+                        DOCKER_DETAIL_SECS
+                    } else {
+                        DOCKER_RETRY_SECS
+                    };
                 let mut state = self.state();
                 state.docker.measuring = false;
-                state.docker.error = result.err();
+                state.docker.measure_error = result.err();
             }
             if now >= next_findings {
                 next_findings = now + FINDINGS_SECS;
@@ -368,8 +469,6 @@ impl App {
     }
 
     fn measure_docker(&self, client: &mut Client) -> Result<(), String> {
-        // Names first, so telemetry can start while sizes are being measured.
-        self.list_containers(client)?;
         let containers = docker::parse_containers(&client.ask(&Query::ContainersWithSize)?)?;
         let usage = docker::parse_usage(&client.ask(&Query::DiskUsage)?)?;
         let mut layers = HashMap::new();

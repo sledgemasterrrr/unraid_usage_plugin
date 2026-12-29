@@ -5,9 +5,10 @@ use crate::scan::{DiskScan, Folder};
 use serde::Serialize;
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-/// Latest scan per disk name.
-pub type Scans = BTreeMap<String, DiskScan>;
+/// Latest scan per disk name. Cheap to clone, so answering does not hold up the sampler.
+pub type Scans = BTreeMap<String, Arc<DiskScan>>;
 
 #[derive(Debug, Default, PartialEq, Serialize)]
 pub struct Entry {
@@ -86,7 +87,7 @@ pub fn folder_sizes(scans: &Scans, min_bytes: u64) -> Vec<(String, u64)> {
 
 /// (share, disk, bytes) for every share on every disk.
 pub fn share_usage(scans: &Scans) -> Vec<(String, String, u64)> {
-    let shares = |(disk, scan): (&String, &DiskScan)| {
+    let shares = |(disk, scan): (&String, &Arc<DiskScan>)| {
         let row = |f: &Folder| (f.name.clone(), disk.clone(), f.bytes);
         scan.root.children.iter().map(row).collect::<Vec<_>>()
     };
@@ -147,7 +148,7 @@ pub fn search<'a>(scans: &'a Scans, q: &Search) -> Hits<'a> {
         .under
         .as_deref()
         .map(|u| format!("{}/", u.trim_matches('/')));
-    let mut files: Vec<Hit> = scans
+    let found = scans
         .iter()
         .filter(|(disk, _)| q.disk.as_ref().is_none_or(|d| d == *disk))
         .flat_map(|(disk, scan)| scan.files.iter().map(move |f| (disk, f)))
@@ -171,15 +172,26 @@ pub fn search<'a>(scans: &'a Scans, q: &Search) -> Hits<'a> {
             size: f.size,
             allocated: f.allocated,
             modified: f.modified,
-        })
-        .collect();
-    match q.sort {
-        Sort::Largest => files.sort_by_key(|f| Reverse(f.size)),
-        Sort::Oldest => files.sort_by_key(|f| f.modified),
-        Sort::Newest => files.sort_by_key(|f| Reverse(f.modified)),
+        });
+    let keep_best = |files: &mut Vec<Hit>| {
+        match q.sort {
+            Sort::Largest => files.sort_by_key(|f| Reverse(f.size)),
+            Sort::Oldest => files.sort_by_key(|f| f.modified),
+            Sort::Newest => files.sort_by_key(|f| Reverse(f.modified)),
+        }
+        files.truncate(q.limit);
+    };
+    let (mut count, mut bytes, mut files) = (0, 0, Vec::new());
+    for hit in found {
+        count += 1;
+        bytes += hit.size;
+        files.push(hit);
+        // Only the best matches are kept, however many there are.
+        if files.len() > 2 * q.limit + 1000 {
+            keep_best(&mut files);
+        }
     }
-    let (count, bytes) = (files.len(), files.iter().map(|f| f.size).sum());
-    files.truncate(q.limit);
+    keep_best(&mut files);
     Hits {
         count,
         bytes,
@@ -236,7 +248,10 @@ mod tests {
             min_size: 8,
             ..DiskScan::default()
         };
-        Scans::from([("disk1".into(), one), ("disk2".into(), two)])
+        Scans::from([
+            ("disk1".into(), Arc::new(one)),
+            ("disk2".into(), Arc::new(two)),
+        ])
     }
 
     #[test]

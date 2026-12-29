@@ -12,7 +12,8 @@ use std::path::Path;
 pub const SLOT_BYTES: u64 = 4 << 20;
 const MAGIC: [u8; 8] = *b"ULENS01\0";
 const HEADER: usize = 24; // magic 8, generation 8, length 4, crc 4
-const MAX_UNPACKED: usize = 64 << 20;
+const MAX_PACKED: u64 = 32 << 20;
+const MAX_UNPACKED: usize = 128 << 20;
 
 pub struct Store {
     slots: [File; 2],
@@ -22,23 +23,12 @@ pub struct Store {
 
 impl Store {
     /// Open or create `history-a.bin` and `history-b.bin`. Must run before the lock-down.
-    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
     pub fn open(dir: &Path) -> io::Result<Self> {
-        let open = |name| {
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(dir.join(name))?;
-            if file.metadata()?.len() != SLOT_BYTES {
-                file.set_len(SLOT_BYTES)?;
-                file.sync_all()?;
-            }
-            Ok::<_, io::Error>(file)
-        };
         Ok(Self {
-            slots: [open("history-a.bin")?, open("history-b.bin")?],
+            slots: [
+                open_own(&dir.join("history-a.bin"), SLOT_BYTES)?,
+                open_own(&dir.join("history-b.bin"), SLOT_BYTES)?,
+            ],
             newest: None,
         })
     }
@@ -53,7 +43,7 @@ impl Store {
         found.sort_by_key(|(generation, ..)| std::cmp::Reverse(*generation));
         let (generation, slot, packed) = found.into_iter().next()?;
         self.newest = Some((slot, generation));
-        miniz_oxide::inflate::decompress_to_vec_with_limit(&packed, MAX_UNPACKED).ok()
+        unpack(&packed)
     }
 
     /// `Ok(false)` if the payload does not fit; the caller should drop old data and retry.
@@ -66,18 +56,94 @@ impl Store {
             Some((slot, generation)) => (1 - slot, generation + 1),
             None => (0, 1),
         };
-        let mut record = Vec::with_capacity(HEADER + packed.len());
-        record.extend_from_slice(&MAGIC);
-        record.extend_from_slice(&generation.to_le_bytes());
-        record.extend_from_slice(&(packed.len() as u32).to_le_bytes());
-        let crc = crc32(&[&record, &packed]);
-        record.extend_from_slice(&crc.to_le_bytes());
-        record.extend_from_slice(&packed);
-        self.slots[slot].write_all_at(&record, 0)?;
+        self.slots[slot].write_all_at(&record(generation, &packed), 0)?;
         self.slots[slot].sync_data()?;
         self.newest = Some((slot, generation));
         Ok(true)
     }
+}
+
+/// The last scan results, kept in RAM (`/var/run`) so that restarting the service, for example
+/// by changing a setting, does not read the disks again.
+pub struct Cache(File);
+
+impl Cache {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        open_own(path, 0).map(Self)
+    }
+
+    pub fn load(&self) -> Option<Vec<u8>> {
+        unpack(&read_slot(&self.0)?.1)
+    }
+
+    pub fn save(&self, payload: &[u8]) -> io::Result<()> {
+        let packed = miniz_oxide::deflate::compress_to_vec(payload, 1);
+        if packed.len() as u64 > MAX_PACKED {
+            return Ok(());
+        }
+        self.0.write_all_at(&record(1, &packed), 0)
+    }
+}
+
+fn unpack(packed: &[u8]) -> Option<Vec<u8>> {
+    miniz_oxide::inflate::decompress_to_vec_with_limit(packed, MAX_UNPACKED).ok()
+}
+
+/// Open one of our own files, or create it `size` bytes long. This runs as root, so anything
+/// that is not certainly ours is refused and left exactly as it is.
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+fn open_own(path: &Path, size: u64) -> io::Result<File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let refuse = |why: &str| {
+        io::Error::other(format!(
+            "{} {why}; it was not touched. Move it away to continue",
+            path.display()
+        ))
+    };
+    let folder = path.parent().unwrap_or(Path::new("/"));
+    if !std::fs::symlink_metadata(folder)?.is_dir() {
+        return Err(refuse("is not in a real folder"));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => options.create_new(true).open(path)?,
+        Err(e) => return Err(e),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(refuse("is not a plain file"));
+    }
+    let mut head = [0; 8];
+    let known = (meta.len().min(8)) as usize;
+    file.read_exact_at(&mut head[..known], 0)?;
+    // An empty file is one we were creating when the power failed.
+    let ours = meta.len() == 0
+        || (size == 0 || meta.len() == size) && (head == MAGIC || size > 0 && head == [0; 8]);
+    if !ours {
+        return Err(refuse("does not look like a Usage Lens file"));
+    }
+    if meta.len() == 0 && size > 0 {
+        file.set_len(size)?;
+        file.sync_all()?;
+    }
+    Ok(file)
+}
+
+fn record(generation: u64, packed: &[u8]) -> Vec<u8> {
+    let mut record = Vec::with_capacity(HEADER + packed.len());
+    record.extend_from_slice(&MAGIC);
+    record.extend_from_slice(&generation.to_le_bytes());
+    record.extend_from_slice(&(packed.len() as u32).to_le_bytes());
+    let crc = crc32(&[&record, packed]);
+    record.extend_from_slice(&crc.to_le_bytes());
+    record.extend_from_slice(packed);
+    record
 }
 
 fn read_slot(file: &File) -> Option<(u64, Vec<u8>)> {
@@ -89,7 +155,7 @@ fn read_slot(file: &File) -> Option<(u64, Vec<u8>)> {
     let generation = u64::from_le_bytes(head[8..16].try_into().ok()?);
     let len = u32::from_le_bytes(head[16..20].try_into().ok()?);
     let crc = u32::from_le_bytes(head[20..24].try_into().ok()?);
-    if u64::from(len) + HEADER as u64 > SLOT_BYTES {
+    if u64::from(len) > MAX_PACKED {
         return None;
     }
     let mut data = vec![0; len as usize];
@@ -145,7 +211,7 @@ mod tests {
         let mut store = Store::open(&dir).unwrap();
         store.save(b"good").unwrap();
         store.save(b"newer").unwrap(); // slot b
-        for cut in [0, 9, 17, 21, 25] {
+        for cut in [9, 17, 21, 25] {
             let file = std::fs::OpenOptions::new()
                 .write(true)
                 .open(dir.join("history-b.bin"))
@@ -162,6 +228,41 @@ mod tests {
             file.write_all_at(&byte, cut).unwrap();
         }
         assert_eq!(Store::open(&dir).unwrap().load().unwrap(), b"newer");
+    }
+
+    #[test]
+    fn files_that_are_not_ours_are_left_alone() {
+        let dir = dir("foreign");
+        let slot = dir.join("history-a.bin");
+        let precious = dir.join("precious");
+        std::fs::write(&precious, "hello").unwrap();
+        for case in ["file", "link", "hard link", "folder"] {
+            match case {
+                "file" => std::fs::write(&slot, "hello").unwrap(),
+                "link" => std::os::unix::fs::symlink(&precious, &slot).unwrap(),
+                "hard link" => std::fs::hard_link(&precious, &slot).unwrap(),
+                _ => std::fs::create_dir(&slot).unwrap(),
+            }
+            assert!(Store::open(&dir).is_err(), "{case}");
+            assert!(Cache::open(&slot).is_err(), "{case}");
+            if case != "folder" {
+                assert_eq!(std::fs::read(&slot).unwrap(), b"hello", "{case}");
+                std::fs::remove_file(&slot).unwrap();
+            }
+        }
+        assert_eq!(std::fs::read(&precious).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn cache_keeps_the_last_payload_whatever_its_size() {
+        let path = dir("cache").join("scans.bin");
+        let cache = Cache::open(&path).unwrap();
+        assert_eq!(cache.load(), None);
+        for text in ["a much longer first payload 0123456789", "short"] {
+            cache.save(text.as_bytes()).unwrap();
+            let again = Cache::open(&path).unwrap();
+            assert_eq!(again.load().unwrap(), text.as_bytes());
+        }
     }
 
     #[test]

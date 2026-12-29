@@ -12,7 +12,7 @@ use std::path::Path;
 use std::time::Duration;
 
 const SOCKET: &str = "/var/run/docker.sock";
-const MAX_REPLY: u64 = 64 << 20;
+const MAX_REPLY: u64 = 16 << 20;
 /// `system/df` can take minutes on a large docker.img.
 const TIMEOUT: Duration = Duration::from_secs(600);
 

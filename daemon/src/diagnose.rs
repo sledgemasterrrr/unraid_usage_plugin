@@ -95,10 +95,10 @@ fn nested(a: &str, b: &str) -> bool {
     Path::new(a).starts_with(b) || Path::new(b).starts_with(a)
 }
 
-/// Folders every Linux image has. `/usr` is not a misspelling of `/user`.
+/// Top folders every Linux image has. `/usr` is not a misspelling of `/user`.
 fn standard_folder(path: &str) -> bool {
     matches!(
-        path.trim_start_matches('/').split('/').next(),
+        path.strip_prefix('/'),
         Some(
             "bin"
                 | "etc"
@@ -119,12 +119,15 @@ fn standard_folder(path: &str) -> bool {
 /// The two paths look like spellings of the same folder.
 fn misspelled(a: &str, b: &str) -> bool {
     let (a, b) = (a.trim_end_matches('/'), b.trim_end_matches('/'));
-    if a.is_empty() || b.is_empty() || nested(a, b) || standard_folder(a) {
+    if a.is_empty() || b.is_empty() || nested(a, b) {
         return false;
     }
     // A grouped layer entry may be one level deeper than the intended mount.
     let depth = b.matches('/').count();
     let a = a.match_indices('/').nth(depth).map_or(a, |(i, _)| &a[..i]);
+    if standard_folder(a) {
+        return false;
+    }
     let (a, b) = (a.to_lowercase(), b.to_lowercase());
     if a == b {
         return true;
@@ -778,6 +781,10 @@ mod tests {
         data.containers[0].mounts = vec![bind("/mnt/user/me", "/user")];
         data.layers.get_mut(&id).unwrap()[0].path = "/usr/lib".into();
         assert!(diagnose(&data.facts()).is_empty());
+        // Inside a standard folder a misspelling still counts.
+        data.containers[0].mounts = vec![bind("/mnt/user/dl", "/var/downloads")];
+        data.layers.get_mut(&id).unwrap()[0].path = "/var/download".into();
+        assert_eq!(diagnose(&data.facts())[0].rule, "path-near-miss");
     }
 
     #[test]

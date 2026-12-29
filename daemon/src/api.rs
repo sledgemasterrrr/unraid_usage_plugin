@@ -3,16 +3,20 @@
 //! `GET /path?query` reads. `POST /path?query` asks for a rescan or refresh; that is all it can do.
 
 use crate::app::{now, App};
-use crate::history::{named_range, Range};
+use crate::history::{day_range, named_range, Range};
 use crate::library::{self, Search, Sort};
 use crate::sys;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Error, ErrorKind, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-const MAX_REQUEST: u64 = 8192;
+const MAX_REQUEST: usize = 8192;
+/// Threads answering requests, so one slow client cannot block the others.
+pub const WORKERS: usize = 3;
+const READ_TIME: Duration = Duration::from_secs(3);
+const WRITE_TIME: Duration = Duration::from_secs(15);
 const MAX_POINTS: usize = 180;
 
 pub fn serve(app: &App, listener: &UnixListener) {
@@ -25,14 +29,42 @@ pub fn serve(app: &App, listener: &UnixListener) {
     }
 }
 
-fn answer(app: &App, stream: UnixStream) -> std::io::Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
-    let mut line = String::new();
-    BufReader::new((&stream).take(MAX_REQUEST)).read_line(&mut line)?;
+/// One line within `limit` seconds in total, however slowly it arrives.
+fn read_line(mut stream: &UnixStream, limit: Duration) -> std::io::Result<String> {
+    let deadline = Instant::now() + limit;
+    let mut line = Vec::new();
+    let mut chunk = [0; 1024];
+    loop {
+        stream.set_read_timeout(Some(time_left(deadline)?))?;
+        let n = stream.read(&mut chunk)?;
+        let end = chunk[..n].iter().position(|&b| b == b'\n');
+        line.extend_from_slice(&chunk[..end.unwrap_or(n)]);
+        if line.len() > MAX_REQUEST || (n == 0 && end.is_none()) {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        if end.is_some() {
+            return String::from_utf8(line).map_err(Error::other);
+        }
+    }
+}
+
+fn time_left(deadline: Instant) -> std::io::Result<Duration> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(ErrorKind::TimedOut.into());
+    }
+    Ok(left)
+}
+
+fn answer(app: &App, mut stream: UnixStream) -> std::io::Result<()> {
+    let line = read_line(&stream, READ_TIME)?;
     let reply = handle(app, line.trim_end()).unwrap_or_else(|e| json!({ "error": e }));
-    let mut stream = stream;
-    stream.write_all(reply.to_string().as_bytes())
+    let deadline = Instant::now() + WRITE_TIME;
+    for part in reply.to_string().as_bytes().chunks(64 << 10) {
+        stream.set_write_timeout(Some(time_left(deadline)?))?;
+        stream.write_all(part)?;
+    }
+    Ok(())
 }
 
 struct Params(HashMap<String, String>);
@@ -54,9 +86,14 @@ impl Params {
     fn size(&self, key: &str) -> Option<u64> {
         u64::try_from(self.number(key)?).ok()
     }
-    /// `range=today|week|month|year|24h` or `from` and `to`.
+    /// `range=today|week|month|year|24h`, `first` and `last` (dates, on the server's calendar),
+    /// or `from` and `to` (seconds).
     fn range(&self) -> Result<Range, String> {
         let now = now();
+        if let (Some(first), Some(last)) = (self.text("first"), self.text("last")) {
+            return day_range(first, last, &sys::utc_offset)
+                .ok_or("choose a first day that is not after the last".into());
+        }
         match (self.text("range"), self.number("from"), self.number("to")) {
             (Some("24h"), ..) => Ok(Range {
                 from: now - 86_400,
@@ -100,10 +137,10 @@ pub fn handle(app: &App, request: &str) -> Result<Value, String> {
             let name = p.text("name").ok_or("name is missing")?;
             Ok(json!({ "points": app.state().history.container_points(name, p.range()?) }))
         }
-        ("GET", "/tree") => Ok(json!(library::list(
-            &app.state().scans,
-            p.text("path").unwrap_or("")
-        ))),
+        ("GET", "/tree") => {
+            let scans = app.state().scans.clone();
+            Ok(json!(library::list(&scans, p.text("path").unwrap_or(""))))
+        }
         ("GET", "/files") => Ok(files(app, &p)),
         ("GET", "/docker") => Ok(json!(app.state().docker)),
         ("POST", "/scan") => {
@@ -129,6 +166,7 @@ fn status(app: &App) -> Value {
             let row = json!({
                 "finished": s.finished, "seconds": s.seconds, "files": s.root.files,
                 "bytes": s.root.bytes, "unreadable": s.unreadable, "next": next,
+                "incomplete": s.incomplete,
             });
             (disk.clone(), row)
         })
@@ -218,10 +256,13 @@ fn files(app: &App, p: &Params) -> Value {
         },
         limit: p.size("limit").unwrap_or(200).min(2000) as usize,
     };
-    let state = app.state();
-    let mut out = json!(library::search(&state.scans, &query));
-    out["scanned"] = json!(state.scans.len());
-    out["disks"] = json!(state.storage.disks.len());
+    let (scans, disks) = {
+        let state = app.state();
+        (state.scans.clone(), state.storage.disks.len())
+    };
+    let mut out = json!(library::search(&scans, &query));
+    out["scanned"] = json!(scans.len());
+    out["disks"] = json!(disks);
     out
 }
 
@@ -245,6 +286,7 @@ mod tests {
             "/files?min=10",
             "/docker",
             "/container?name=x&from=1&to=2",
+            "/report?first=2026-02-28&last=2026-03-01",
         ] {
             handle(&app, &format!("GET {path}")).unwrap_or_else(|e| panic!("{path}: {e}"));
         }
@@ -262,6 +304,8 @@ mod tests {
             "GET /scan",
             "GET /report",
             "GET /report?from=5&to=1",
+            "GET /report?first=2026-03-01&last=2026-02-28",
+            "GET /report?first=2026-02-30&last=2026-03-28",
             "GET /report?from=-9223372036854775808&to=9223372036854775807",
             "GET /report?range=%ff%",
             "GET /container",
@@ -273,6 +317,21 @@ mod tests {
             "GET /files?min=-1&max=99999999999999999999&older_days=9223372036854775807&limit=-5",
         )
         .unwrap();
+    }
+
+    #[test]
+    fn slow_or_endless_requests_are_cut_off() {
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        theirs.write_all(b"GET /sta").unwrap();
+        let started = Instant::now();
+        assert!(read_line(&ours, Duration::from_millis(200)).is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        theirs.write_all(b"tus\nrest").unwrap();
+        assert_eq!(read_line(&ours, READ_TIME).unwrap(), "tus");
+        let writer = std::thread::spawn(move || theirs.write_all(&vec![b'a'; 100_000]));
+        assert!(read_line(&ours, READ_TIME).is_err());
+        drop(ours);
+        let _ = writer.join();
     }
 
     #[test]

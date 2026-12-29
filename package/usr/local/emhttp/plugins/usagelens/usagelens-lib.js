@@ -65,9 +65,10 @@
     return data;
   }
 
-  /* Light or dark is measured, not guessed from a theme name, so custom themes work too. */
+  /* Light or dark is measured, not guessed from a theme name, so custom themes work too. The
+     parent is asked, because our own style sheet already sets a color on `root`. */
   function matchTheme(root) {
-    const probe = getComputedStyle(root).color.match(/[\d.]+/g) || [0, 0, 0];
+    const probe = getComputedStyle(root.parentElement || root).color.match(/[\d.]+/g) || [0, 0, 0];
     const light = 0.299 * probe[0] + 0.587 * probe[1] + 0.114 * probe[2] > 128;
     root.classList.toggle('ul-dark', light);
   }

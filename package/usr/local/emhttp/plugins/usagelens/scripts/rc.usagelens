@@ -7,14 +7,25 @@ RUN=/var/run/usagelens
 PIDFILE=$RUN/usagelens.pid
 CONFIG=/boot/config/plugins/usagelens
 
-running_pid() {
-  local pid
-  pid=$(cat "$PIDFILE" 2>/dev/null)
-  [[ $pid =~ ^[0-9]+$ && $(cat "/proc/$pid/comm" 2>/dev/null) == usagelensd ]] && echo "$pid"
+# The files below are only touched inside a real folder that belongs to root alone.
+private_folder() {
+  [[ -e $RUN || -L $RUN ]] || mkdir -m 700 "$RUN" || return 1
+  if [[ -L $RUN || ! -d $RUN || $(stat -c '%u %a' "$RUN") != "0 700" ]]; then
+    echo "$RUN is not a private folder of root. It was left alone; Usage Lens will not start."
+    return 1
+  fi
 }
 
-array_started() {
-  grep -q '^fsState="Started"' /var/local/emhttp/var.ini 2>/dev/null
+# Prints "pid start-time", which names one process for good, even if its number is reused.
+running() {
+  local pid stat
+  [[ -f $PIDFILE && ! -L $PIDFILE ]] || return 1
+  read -r pid <"$PIDFILE"
+  [[ $pid =~ ^[0-9]+$ ]] || return 1
+  stat=$(cat "/proc/$pid/stat" 2>/dev/null) || return 1
+  [[ $stat == "$pid (usagelensd) "[!Z]* ]] || return 1
+  read -ra stat <<<"${stat##*) }"
+  echo "$pid ${stat[19]}"
 }
 
 start() {
@@ -22,22 +33,22 @@ start() {
     echo "Usage Lens is disabled in its settings."
     return 0
   fi
-  if [[ -n $(running_pid) ]]; then
+  if [[ -n $(running) ]]; then
     echo "Usage Lens is already running."
     return 0
   fi
-  if ! array_started; then
+  if ! grep -q '^fsState="Started"' /var/local/emhttp/var.ini 2>/dev/null; then
     echo "Usage Lens will start with the array."
     return 0
   fi
-  mkdir -p "$CONFIG" "$RUN" && chmod 700 "$RUN" || return 1
+  mkdir -p "$CONFIG" || return 1
   # Our own leftovers from an unclean stop.
   rm -f "$RUN/usagelens.sock" "$PIDFILE"
   cd / || return 1
-  setsid "$DAEMON" </dev/null > >(exec logger -t usagelens >/dev/null 2>&1) 2>&1 &
+  setsid "$DAEMON" </dev/null 9>&- > >(exec logger -t usagelens >/dev/null 2>&1 9>&-) 2>&1 &
   echo $! >"$PIDFILE"
   sleep 0.5
-  if [[ -z $(running_pid) ]]; then
+  if [[ -z $(running) ]]; then
     echo "Usage Lens did not start. See the system log for the reason."
     return 1
   fi
@@ -45,28 +56,38 @@ start() {
 }
 
 stop() {
-  local pid
-  pid=$(running_pid)
-  if [[ -z $pid ]]; then
+  local id signal
+  id=$(running)
+  if [[ -z $id ]]; then
     echo "Usage Lens is not running."
     return 0
   fi
-  kill -TERM "$pid" 2>/dev/null
-  for _ in {1..25}; do
-    [[ -z $(running_pid) ]] && break
-    sleep 0.2
+  # KILL is safe: it only ever reads, and its history survives an interrupted save.
+  for signal in TERM KILL; do
+    [[ $(running) == "$id" ]] && kill -"$signal" "${id% *}" 2>/dev/null
+    for _ in {1..25}; do
+      if [[ $(running) != "$id" ]]; then
+        rm -f "$PIDFILE"
+        echo "Usage Lens stopped."
+        return 0
+      fi
+      sleep 0.2
+    done
   done
-  # Safe: it only ever reads, and its history survives an interrupted save.
-  [[ -n $(running_pid) ]] && kill -KILL "$pid" 2>/dev/null
-  rm -f "$PIDFILE"
-  echo "Usage Lens stopped."
+  echo "Usage Lens could not be stopped (process ${id% *})."
+  return 1
 }
 
+if [[ $1 == status ]]; then
+  if [[ -n $(running) ]]; then echo "running"; exit 0; else echo "stopped"; exit 1; fi
+fi
+private_folder || exit 1
+# One at a time: a stop must never overtake a start.
+exec 9>"$RUN/lock"
+flock -w 20 9 || { echo "Another start or stop is still busy."; exit 1; }
 case "$1" in
   start) start ;;
   stop) stop ;;
-  restart) stop; start ;;
-  status)
-    if [[ -n $(running_pid) ]]; then echo "running"; else echo "stopped"; exit 1; fi ;;
+  restart) stop && start ;;
   *) echo "usage: $0 start|stop|restart|status"; exit 1 ;;
 esac

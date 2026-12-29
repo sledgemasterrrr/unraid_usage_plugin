@@ -15,9 +15,9 @@ fuzz_target!(|data: &[u8]| {
             let _ = h.folder_growth(range);
         }
     }
-    h.record_space(now, -18_000, &Storage::default().disks);
-    h.record_io(now, -18_000, &IoSample::default());
-    h.record_folders(now, -18_000, vec![("a".into(), 1)]);
+    h.record_space(now, &|_| -18_000, &Storage::default().disks);
+    h.record_io(now, &|_| -18_000, &IoSample::default());
+    h.record_folders(now, &|_| -18_000, vec![("a".into(), 1)], 1);
     h.forget_unused_names();
     h.shed();
     assert!(h.is_consistent());

@@ -86,7 +86,7 @@ Stacked devices (loop on pool, dm-crypt on md) can report the same bytes twice; 
 
 ## 5. History
 
-In memory: 5-minute points for 48 h, hourly for 90 days, daily for 5 years. Persisted as
+In memory: 5-minute points for 48 h, hourly for 40 days, daily for 5 years. Persisted as
 one compressed, checksummed snapshot written alternately to slot A and slot B (pre-opened
 descriptors of preallocated files, so no rename, resize or delete is needed; a torn write leaves
 the other slot valid). The header carries magic, schema, generation, length and checksum. Flushed every 6 h and at shutdown. Default location is the flash config folder; selectable.
@@ -96,7 +96,13 @@ combined total: adding and deleting the same amount within one interval cancels 
 While the mover runs, samples are held so a move is not counted as add + remove. A disk that
 appears, disappears or changes size contributes no change for that interval.
 
-Memory is bounded: the scan streams, and folds folders under 50 MB into their parent.
+Before each disk, and every 50 ms of work during it, the scanner checks again whether the disk is
+still awake and free for use. Results are also kept in a file in RAM (`/var/run/usagelens`), so
+restarting the service or the array does not read the disks again; a reboot does, once.
+
+Memory is bounded: the scan streams, and folds folders under 50 MB into their parent. One budget
+(40 MB of large-file names, 200,000 folders) is divided over all disks; if it runs out, the smallest
+entries go first and the page says so.
 
 ## 6. Diagnostics
 
@@ -110,6 +116,9 @@ Each finding is **confirmed** (directly observed) or **suspected** (a pattern). 
 is only confirmed if the container really has data there in its writable layer.
 
 ## 7. Who built what
+
+Each side reviewed the other's code. Codex's review of Claude's half found 25 problems (three of them in
+the start-up code that still runs as root); all were fixed and got regression tests where possible.
 
 Claude leads and has final say: contract, sandbox and broker, history, scanner, API, web UI,
 packaging, CI. Codex (gpt-6.3-astra): Unraid state parsing, Docker parsing, telemetry and

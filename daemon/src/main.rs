@@ -9,7 +9,7 @@ use usagelensd::config::Config;
 use usagelensd::history::History;
 use usagelensd::model::Roots;
 use usagelensd::sandbox::{lock_down, Role};
-use usagelensd::store::Store;
+use usagelensd::store::{Cache, Store};
 use usagelensd::sys;
 
 const USAGE: &str = "usage: usagelensd [--data DIR] [--socket PATH] [--emhttp DIR] [--check]";
@@ -45,6 +45,7 @@ fn parse_args() -> Result<Args, String> {
 
 fn run() -> Result<(), String> {
     let args = parse_args()?;
+    sys::drop_inherited_files().map_err(|e| format!("closing inherited files: {e}"))?;
     if args.check {
         return lock_down(Role::Main {
             inspect_processes: true,
@@ -57,6 +58,8 @@ fn run() -> Result<(), String> {
     let docker = sys::fork_with(broker::serve).map_err(|e| format!("starting broker: {e}"))?;
     let mut store = Store::open(&args.data)
         .map_err(|e| format!("opening history in {}: {e}", args.data.display()))?;
+    let cache = Cache::open(&args.socket.with_file_name("scans.bin"))
+        .map_err(|e| format!("opening the scan cache: {e}"))?;
     let listener = UnixListener::bind(&args.socket)
         .map_err(|e| format!("binding {}: {e}", args.socket.display()))?;
     lock_down(Role::Main {
@@ -69,10 +72,13 @@ fn run() -> Result<(), String> {
         .and_then(|b| History::decode(&b))
         .filter(History::is_consistent);
     let app = App::new(config, args.roots, history.unwrap_or_default());
+    app.restore_scans(&cache);
     eprintln!("running read-only; the kernel now refuses any change to files");
     std::thread::scope(|threads| {
-        threads.spawn(|| api::serve(&app, &listener));
-        threads.spawn(|| app.run_scanner());
+        for _ in 0..api::WORKERS {
+            threads.spawn(|| api::serve(&app, &listener));
+        }
+        threads.spawn(|| app.run_scanner(&cache));
         threads.spawn(|| app.run_docker(Client::new(docker)));
         app.run_sampler(store);
         // Other threads may be waiting on a disk or a socket; they hold nothing worth saving.

@@ -7,14 +7,12 @@
   const PERIODS = [['today', 'Today'], ['week', 'This week'], ['month', 'This month'], ['year', 'This year']];
   const custom = h('div'), main = h('div');
   const from = h('input', { type: 'date', 'aria-label': 'First day' }), to = h('input', { type: 'date', 'aria-label': 'Last day' });
-  let offset = 0;
 
   const cells = c => [c.added, c.removed].map(n => h('td', { class: 'ul-r ul-num' }, bytes(n))).concat(h('td', { class: 'ul-r ul-num' }, signed(c.added - c.removed)));
   async function showCustom() {
     if (!from.value || !to.value || from.value > to.value) return;
-    const day = v => Date.parse(v + 'T00:00:00Z') / 1000 - offset;
     try {
-      const r = await api('/report', { from: day(from.value), to: day(to.value) + 86400 });
+      const r = await api('/report', { first: from.value, last: to.value });
       custom.replaceChildren(h('table', {}, h('tbody', {}, h('tr', {}, h('td', {}, 'Selected days'), cells(r.total)))));
     } catch (e) { custom.replaceChildren(h('p', { class: 'ul-muted' }, e.message)); }
   }
@@ -24,7 +22,6 @@
   async function refresh() {
     try {
       const d = await api('/summary');
-      offset = d.offset;
       const top = d.top.map(c => c.name).join(', ');
       main.replaceChildren(
         h('table', {}, h('thead', {}, h('tr', {}, ['', 'Added', 'Removed', 'Net'].map((n, i) => h('th', { class: i && 'ul-r' }, n)))),

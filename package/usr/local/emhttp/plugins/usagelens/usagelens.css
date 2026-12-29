@@ -30,6 +30,7 @@
 .ul label { display: inline-flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--ul-muted); }
 .ul-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .ul-row.ul-end { align-items: flex-end; }
+.ul-row.ul-gap { gap: 8px 16px; }
 .ul-spread { justify-content: space-between; }
 .ul-tabs { border-bottom: 1px solid var(--ul-line); gap: 0; margin: 14px 0 18px; }
 .ul-tabs button { border: 0; border-radius: 0; padding: 8px 16px; font-size: 14px; border-bottom: 2px solid transparent; color: var(--ul-muted); }

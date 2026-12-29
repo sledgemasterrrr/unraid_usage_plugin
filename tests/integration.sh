@@ -79,13 +79,16 @@ docker run -d --name lost -v /mnt/disk1/media:/downloads alpine:3 \
 docker run -d --name ram -v /mnt/nopool/appdata:/config alpine:3 sleep infinity >/dev/null
 for _ in {1..60}; do docker exec lost sh -c '[ $(stat -c %s /download/big.bin) -ge 272629760 ]' 2>/dev/null && break; sleep 1; done
 containers_before=$(docker ps -aq --no-trunc | sort | sha256sum)
+# Names, sizes, owners and all times, so even a changed access time is noticed.
 fingerprint() { find /mnt/disk1 /mnt/cache -printf '%p %s %m %U %T@ %C@ %A@ %i\n' | sort | sha256sum; }
-before=$(fingerprint)
 
 step "start"
 echo 'MIN_FILE_MB="100"' > "$data/usagelens.cfg"
 start() { "$bin" --data "$data" --socket "$sock" --emhttp "$emhttp" 2>>"$work/log" & pid=$!; }
-start
+# Hand over a writable file and a folder on a disk, as a careless caller might.
+echo precious > /mnt/disk1/handed-over
+before=$(fingerprint)
+exec 7>>/mnt/disk1/handed-over 8</mnt/disk1; start; exec 7>&- 8<&-
 for _ in {1..50}; do [[ -S $sock ]] && ask 'GET /status' >/dev/null 2>&1 && break; sleep 0.2; done
 check "answers and reports the lock" '.locked == true' "$(ask 'GET /status')"
 
@@ -100,6 +103,9 @@ done
 [[ $(awk '/^CapEff:/{print $2}' /proc/$pid/status) == 0000000000080004 ]] || fail "unexpected daemon capabilities"
 [[ $(awk '/^CapEff:/{print $2}' "/proc/$broker/status") == 0000000000000000 ]] || fail "broker has capabilities"
 for t in "/proc/$pid/task/"*; do grep -q '^Seccomp:.*2' "$t/status" || fail "thread without seccomp"; done
+
+if ls -l "/proc/$pid/fd" "/proc/$broker/fd" | grep /mnt/; then fail "kept a file it was handed"; fi
+ls -l "/proc/$pid/fd" "/proc/$broker/fd"
 
 step "folder scan and search"
 wait_for 60 "sees both disks" 'GET /status' '.storage.disks | length == 2'
@@ -120,16 +126,25 @@ wait_for 90 "finds the wrong path" 'GET /docker' '[.findings[] | select(.contain
 wait_for 5 "finds data going to RAM" 'GET /docker' '[.findings[] | select(.container == "ram" and .rule == "host-path-ram")] | length == 1'
 check "leaves the healthy container alone" '[.findings[] | select(.container == "good")] | length == 0' "$(ask 'GET /docker')"
 
+step "not one file, time stamp or container changed"
+[[ $(fingerprint) == "$before" ]] || fail "something on the disks changed"
+[[ $(docker ps -aq --no-trunc | sort | sha256sum) == "$containers_before" ]] || fail "containers changed"
+echo "ok: disks are byte-for-byte as before"
+
 step "container traffic is measured and lands on the right disk"
 sleep 65
 docker exec good sh -c 'dd if=/dev/zero of=/config/t bs=1M count=200 conv=fsync 2>/dev/null; rm /config/t'
 wait_for 100 "200 MB to cache by 'good'" 'GET /report?range=24h' '[.containers[] | select(.name == "good") | .pool.write] | add // 0 | . > 190000000 and . < 320000000'
 
-step "nothing changed"
-[[ $(docker ps -aq --no-trunc | sort | sha256sum) == "$containers_before" ]] || fail "containers changed"
+step "added data"
 fallocate -l 200M /mnt/disk1/added.bin; sync
 wait_for 320 "added data is noticed" 'GET /summary' '.today.added > 180000000 and .today.added < 260000000'
 rm /mnt/disk1/added.bin
+
+step "a slow client blocks nobody"
+(printf 'GET /sta'; sleep 8) | socat - "UNIX-CONNECT:$sock" & slow=$!
+time check "answers meanwhile" '.now > 0' "$(ask 'GET /summary')"
+kill $slow 2>/dev/null || true
 
 step "bad input"
 for bad in 'DELETE /containers' 'GET /files?min=%00%ff' 'GET' '' 'GET /tree?path=../../etc' "GET /$(head -c 20000 /dev/zero | tr '\0' a)"; do ask "$bad" >/dev/null || true; done
@@ -141,10 +156,30 @@ kill -TERM $pid; time wait $pid || fail "bad exit code"
 ! kill -0 "$broker" 2>/dev/null || { sleep 1; ! kill -0 "$broker" 2>/dev/null || fail "broker survived"; }
 rm -f "$sock"; start; sleep 1
 check "history survived a restart" '.today.added > 180000000' "$(ask 'GET /summary')"
+check "scans survived a restart, so nothing is read again" '.scans | length == 2' "$(ask 'GET /status')"
 kill -KILL $pid; wait $pid 2>/dev/null || true; rm -f "$sock"; start; sleep 1
 check "history survived a crash" '.today.added > 180000000' "$(ask 'GET /summary')"
 ask 'POST /scan' >/dev/null; kill -TERM $pid; wait $pid || true
+
+step "service script: races, traps and stopping"
+rc=$(dirname "$0")/../package/usr/local/emhttp/plugins/usagelens/scripts/rc.usagelens
+install -m 755 "$bin" /usr/local/sbin/usagelensd
+mkdir -p /var/local/emhttp /boot/config/plugins && cp "$emhttp"/*.ini /var/local/emhttp/
+mkdir "$work/elsewhere" && chmod 755 "$work/elsewhere" && echo keep > "$work/elsewhere/usagelens.pid"
+ln -s "$work/elsewhere" /var/run/usagelens
+! "$rc" start || fail "followed a planted link"
+[[ $(stat -c %a "$work/elsewhere") == 755 && $(cat "$work/elsewhere/usagelens.pid") == keep ]] || fail "changed the link target"
+rm /var/run/usagelens
+for _ in 1 2 3 4; do "$rc" start & done; wait
+[[ $(pgrep -xc usagelensd) == 2 ]] || fail "expected one daemon and one broker"
+"$rc" status; "$rc" restart
+[[ $(pgrep -xc usagelensd) == 2 ]] || fail "restart left something behind"
+time "$rc" stop
+! pgrep -x usagelensd || fail "still running after stop"
+echo hello > /boot/config/plugins/usagelens/history-a.bin
+! "$rc" start || fail "started on top of a file that is not ours"
+[[ $(cat /boot/config/plugins/usagelens/history-a.bin) == hello ]] || fail "touched a file that is not ours"
 docker rm -f good lost ram >/dev/null
 rm -rf /mnt/cache/appdata/app/* # what the 'good' container wrote during the test
 umount /mnt/disk1 /mnt/cache || fail "a disk was still in use"
-echo; echo "ALL PASSED"; echo "(fingerprint before containers wrote: $before)"
+echo; echo "ALL PASSED"

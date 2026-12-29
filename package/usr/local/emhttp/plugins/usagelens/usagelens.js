@@ -7,7 +7,7 @@
   const ADDED = 'var(--ul-a)', REMOVED = 'var(--ul-b)';
   const RANGES = [['24h', 'Last 24 hours'], ['today', 'Today'], ['week', 'This week'], ['month', 'This month'], ['year', 'This year'], ['custom', 'Custom']];
   const TABS = [['overview', 'Overview'], ['containers', 'Containers'], ['folders', 'Folders'], ['files', 'Find big files'], ['docker', 'Docker health']];
-  const state = { tab: location.hash.slice(1) || 'overview', range: 'week', from: '', to: '', path: '', sort: 'write', open: null, search: { min: '10', sort: 'largest' } };
+  const state = { tab: location.hash.slice(1) || 'overview', range: 'week', from: '', to: '', path: '', way: 'write', place: 'all', open: null, search: { min: '10', sort: 'largest' } };
   if (!TABS.some(t => t[0] === state.tab)) state.tab = 'overview';
   let status = null;
 
@@ -41,8 +41,7 @@
   // ---------------------------------------------------------------- header
   function rangeParams() {
     if (state.range !== 'custom') return { range: state.range };
-    const day = v => Date.parse(v + 'T00:00:00Z') / 1000 - status.offset;
-    return { from: day(state.from), to: day(state.to) + 86400 };
+    return { first: state.from, last: state.to };
   }
   function drawHead() {
     const scan = status.scan, disks = status.storage.disks;
@@ -104,7 +103,7 @@
       r.points.length > 0 && section('Disk traffic', legend(traffic), chart({ ...base, height: 160, label: 'Bytes read from and written to disks', series: traffic })),
       section('Folders that changed most', r.folders && h('span', { class: 'ul-muted ul-small' }, `scan of ${when(r.folders.from, 'date')} compared with ${when(r.folders.to, 'date')}`),
         r.folders && r.folders.rows.length
-          ? table([{ name: 'Folder', path: true }, { name: 'Change', right: true }, { name: 'Size now', right: true }], r.folders.rows.slice(0, 12).map(f => [link(f[0], () => { state.path = f[0]; go('folders'); }), signed(f[2]), bytes(f[1])]))
+          ? table([{ name: 'Folder', path: true }, { name: 'Change', right: true }, { name: 'Size now', right: true }], r.folders.rows.slice(0, 12).map(f => [link(f[0], () => { state.path = f[0]; go('folders'); }), (f[1] === null ? 'at least ' : '') + signed(f[2]), f[1] === null ? 'under ' + bytes(r.folders.floor) : bytes(f[1])]))
           : note(r.folders ? 'No folder changed noticeably between these scans.' : 'This needs folder scans from two different days. It will fill in after the next daily scan.')),
       section('Disks', null, table([{ name: 'Disk' }, { name: 'State' }, { name: 'Used', width: '22%' }, { name: 'Free', right: true }, { name: 'Added', right: true }, { name: 'Removed', right: true }, { name: 'Read', right: true }, { name: 'Written', right: true }],
         disks.map(d => { const c = byDisk[d.name] || { added: 0, removed: 0 }, t = io[d.name] || { read: 0, write: 0 }; return [d.name, d.asleep ? 'asleep' : 'awake', h('div', { class: 'ul-meter', title: `${bytes(d.size - d.free)} of ${bytes(d.size)}` }, h('i', { style: { width: (d.size ? (d.size - d.free) / d.size * 100 : 0) + '%' } })), bytes(d.free), bytes(c.added), bytes(c.removed), bytes(t.read), bytes(t.write)]; }))),
@@ -112,26 +111,36 @@
   }
 
   /* docker.img traffic also lands on the disk that holds the image, so it is listed but not summed. */
-  const direct = (c, k) => c.pool[k] + c.array[k] + c.other[k];
-  const totalOf = (c, k) => Math.max(direct(c, k), c.docker[k]) + c.shares_est[k];
-  const approx = (c, k) => (c.shares_est[k] ? '≈ ' : '') + bytes(totalOf(c, k));
-  const SORTS = { write: ['Written', c => totalOf(c, 'write')], read: ['Read', c => totalOf(c, 'read')], pool: ['Cache writes', c => c.pool.write], array: ['Array writes', c => c.array.write], docker: ['docker.img writes', c => c.docker.write], shares_est: ['User share writes', c => c.shares_est.write] };
+  const direct = (io, k) => io.pool[k] + io.array[k] + io.other[k];
+  const measured = (io, k) => Math.max(direct(io, k), io.docker[k]);
+  const PLACES = {
+    all: ['Everything', (io, k) => measured(io, k) + io.shares_est[k], 'Measured traffic plus the estimate for user shares'],
+    pool: ['Cache', (io, k) => io.pool[k], 'Measured directly on cache and other pools'],
+    array: ['Array', (io, k) => io.array[k], 'Measured directly on array disks'],
+    docker: ['docker.img', (io, k) => io.docker[k], 'Measured inside the Docker image'],
+    shares: ['User shares', (io, k) => io.shares_est[k], 'Estimated traffic through /mnt/user'],
+  };
+  const WAYS = { write: 'Written', read: 'Read' };
+  const amount = (io, place, way) => (['all', 'shares'].includes(place) && io.shares_est[way] ? '≈ ' : '') + bytes(PLACES[place][1](io, way));
+  const choice = (key, options) => h('div', { class: 'ul-row', role: 'group' }, options.map(([id, name]) =>
+    h('button', { type: 'button', 'aria-pressed': String(state[key] === id), onclick: () => { state[key] = id; refresh(); } }, name)));
   async function containers() {
     const r = await api('/report', rangeParams());
-    const get = SORTS[state.sort][1], list = r.containers.slice().sort((a, b) => get(b) - get(a)), max = Math.max(1, ...list.map(get));
+    const way = state.way, get = c => PLACES[state.place][1](c, way), list = r.containers.slice().sort((a, b) => get(b) - get(a)), max = Math.max(1, ...list.map(get));
     const parts = [rangeBar(), coverage(r)];
     if (!list.length) return parts.concat(note('No container traffic recorded for this period.'));
-    parts.push(h('div', { class: 'ul-row' }, h('span', { class: 'ul-muted' }, 'Sort by'), Object.entries(SORTS).map(([id, [name]]) => h('button', { type: 'button', 'aria-pressed': String(state.sort === id), onclick: () => { state.sort = id; refresh(); } }, name))));
-    const pair = io => bytes(io.write);
-    parts.push(table([{ name: 'Container' }, { name: SORTS[state.sort][0], width: '20%' }, { name: 'Written', right: true }, { name: 'Read', right: true }, { name: 'To cache', right: true, title: 'Measured writes to cache and other pools' }, { name: 'To array', right: true, title: 'Measured writes straight to array disks' }, { name: 'To docker.img', right: true, title: 'Measured writes inside the Docker image' }, { name: 'Via user shares', right: true, title: 'Estimated writes through /mnt/user' }],
-      list.map(c => [link(c.name, () => { state.open = state.open === c.name ? null : c.name; refresh(); }), bar(get(c), max), approx(c, 'write'), approx(c, 'read'), pair(c.pool), pair(c.array), pair(c.docker), c.shares_est.write ? '≈ ' + bytes(c.shares_est.write) : bytes(0)])));
+    parts.push(h('div', { class: 'ul-row ul-gap' }, choice('way', Object.entries(WAYS)), h('span', { class: 'ul-muted' }, 'ranked by'), choice('place', Object.entries(PLACES).map(([id, p]) => [id, p[0]]))));
     if (state.open && list.some(c => c.name === state.open)) {
       const detail = await api('/container', { name: state.open, ...rangeParams() });
-      const points = detail.points.map(([t, io]) => ({ t, io })), series = [{ name: 'Written', color: ADDED, get: p => totalOf(p.io, 'write') }, { name: 'Read', color: REMOVED, get: p => totalOf(p.io, 'read') }];
+      const points = detail.points.map(([t, io]) => ({ t, io }));
+      const guess = points.some(p => p.io.shares_est.write || p.io.shares_est.read) ? '≈ ' : '';
+      const series = [{ name: guess + 'Written', color: ADDED, get: p => PLACES.all[1](p.io, 'write') }, { name: guess + 'Read', color: REMOVED, get: p => PLACES.all[1](p.io, 'read') }];
       const step = points.length > 1 ? Math.min(...points.slice(1).map((p, i) => p.t - points[i].t)) : r.step;
-      parts.splice(3, 0, section(state.open, legend(series), chart({ points, step, range: { from: points.length ? points[0].t : r.range.from, to: Math.min(r.range.to, status.now + step) }, label: `Traffic of ${state.open}`, series })));
+      parts.push(section(state.open, legend(series), chart({ points, step, range: { from: points.length ? points[0].t : r.range.from, to: Math.min(r.range.to, status.now + step) }, label: `Traffic of ${state.open}`, series })));
     }
-    parts.push(h('p', { class: 'ul-muted ul-small' }, '≈ marks an estimate. Unraid does the disk work for /mnt/user itself, so the kernel cannot say exactly which container caused it. Usage Lens shares out the real total among containers that had files open there. All other columns are measured. docker.img writes also reach the disk holding the image, so the columns overlap.'));
+    parts.push(table([{ name: 'Container' }, { name: `${WAYS[way]}: ${PLACES[state.place][0]}`, width: '24%' }, ...Object.values(PLACES).map(p => ({ name: p[0], title: p[2], right: true }))],
+      list.map(c => [link(c.name, () => { state.open = state.open === c.name ? null : c.name; refresh(); }), bar(get(c), max), ...Object.keys(PLACES).map(p => amount(c, p, way))])));
+    parts.push(h('p', { class: 'ul-muted ul-small' }, '≈ marks an estimate. Unraid does the disk work for /mnt/user itself, so the kernel cannot say exactly which container caused it. Usage Lens shares out the real total among containers that had files open there. Cache, Array and docker.img are measured. docker.img traffic also reaches the disk holding the image, so the columns overlap.'));
     return parts;
   }
 
@@ -147,6 +156,7 @@
     if (tree.rest_bytes > 0) rows.push([h('span', { class: 'ul-muted' }, 'Files here and small folders'), bar(tree.rest_bytes, max), bytes(tree.rest_bytes), '', '', '']);
     return [crumbs,
       missing.length > 0 && note('Not included yet: ', missing.join(', '), '. Sleeping disks are not woken for a scan.', ' ', link('Scan all disks, including sleeping ones', () => confirm('This wakes every sleeping disk once. Continue?') && act('/scan', { wake: 1 }))),
+      Object.values(status.scans).some(x => x.incomplete) && note('One of the disks holds so many files that a memory limit was reached. Its totals may be slightly off.'),
       h('div', { class: 'ul-tiles' }, tile(names.length ? names[names.length - 1] : 'All shares', bytes(tree.bytes), `${count(tree.files)} files, measured ${ago(oldest, status.now)}`)),
       table([{ name: 'Folder', path: true }, { name: '', width: '28%' }, { name: 'Size', right: true }, { name: 'Files', right: true }, { name: 'Last change', right: true }, { name: 'On' }], rows)];
   }
@@ -203,13 +213,13 @@
   }
   async function docker() {
     const d = await api('/docker');
-    if (d.error && !d.containers.length) return [note(d.error)];
     const u = d.usage, sum = (list, f) => list.reduce((n, x) => n + (f(x) || 0), 0), logs = Object.values(d.logs).reduce((a, b) => a + b, 0);
     const parts = u ? [['Images', u.layers_bytes], ['Container data', sum(d.containers, c => c.layer_bytes)], ['Volumes', sum(u.volumes, v => v.bytes)], ['Build cache', u.build_cache_bytes], ['Logs', logs]] : [];
     const max = Math.max(1, ...parts.map(p => p[1]));
     return [
       h('div', { class: 'ul-row ul-spread' }, h('span', { class: 'ul-muted' }, d.measuring ? 'Measuring now…' : d.measured ? `Sizes measured ${ago(d.measured, status.now)}` : 'Not measured yet'), h('button', { type: 'button', disabled: d.measuring, onclick: () => act('/docker', {}) }, 'Measure again')),
-      d.error && note(d.error),
+      d.offline && note(d.offline),
+      d.measure_error && note('The last measurement failed: ', d.measure_error, d.measured ? '. Older sizes are shown.' : ''),
       h('div', { class: 'ul-two' },
         d.fs && section(d.is_image ? 'docker.img' : 'Disk holding Docker', null, h('div', { class: 'ul-tile' }, h('b', {}, `${Math.round((d.fs[0] - d.fs[1]) / d.fs[0] * 100)}% full`), h('div', { class: 'ul-meter' }, h('i', { style: { width: (d.fs[0] - d.fs[1]) / d.fs[0] * 100 + '%' } })), h('span', { class: 'ul-muted ul-small' }, `${bytes(d.fs[0] - d.fs[1])} of ${bytes(d.fs[0])}`))),
         u && section('What is in it', null, table([{ name: 'Kind' }, { name: '', width: '45%' }, { name: 'Size', right: true }], parts.map(p => [p[0], bar(p[1], max), bytes(p[1])])))),
@@ -217,7 +227,7 @@
         d.findings.length > 0 && h('p', { class: 'ul-muted ul-small' }, 'Usage Lens never runs these commands. Read them first, then run them yourself in the Unraid terminal if you agree.')),
       section('Containers', null, table([{ name: 'Container' }, { name: 'State' }, { name: 'Written inside the container', right: true, title: 'Lives in docker.img and is lost when the container is updated' }, { name: 'Logs', right: true }, { name: 'Folder mappings', path: true }],
         d.containers.slice().sort((a, b) => (b.layer_bytes || 0) - (a.layer_bytes || 0)).map(c => [c.name, c.running ? 'running' : 'stopped', c.layer_bytes === null ? '' : bytes(c.layer_bytes), bytes(d.logs[c.id] || 0),
-          h('details', {}, h('summary', {}, `${c.mounts.length} mappings`), c.mounts.map(m => h('div', { class: 'ul-small' }, `${m.target} → ${m.source || m.kind}${m.writable ? '' : ' (read only)'}`)))])))];
+          h('details', {}, h('summary', {}, `${c.mounts.length} ${c.mounts.length === 1 ? 'mapping' : 'mappings'}`), c.mounts.map(m => h('div', { class: 'ul-small' }, `${m.target} → ${m.source || m.kind}${m.writable ? '' : ' (read only)'}`)))])))];
   }
 
   // ---------------------------------------------------------------- loop

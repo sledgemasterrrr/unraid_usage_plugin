@@ -72,6 +72,27 @@ pub fn lowest_priority() {
 #[cfg(not(target_os = "linux"))]
 pub fn lowest_priority() {}
 
+/// Close every descriptor we were started with except stdin, stdout and stderr, and point the
+/// first two at `/dev/null`. The lock stops us from opening files for writing, so nothing
+/// writable may be handed in through the back door either. Call first, before opening anything.
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+pub fn drop_inherited_files() -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    #[cfg(target_os = "linux")]
+    // SAFETY: no Rust object owns a descriptor yet, so none is closed behind its back.
+    if unsafe { libc::syscall(libc::SYS_close_range, 3, libc::c_uint::MAX, 0) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let null = std::fs::File::open("/dev/null")?;
+    for fd in [0, 1] {
+        // SAFETY: replaces a standard stream with a valid descriptor.
+        if unsafe { libc::dup2(null.as_raw_fd(), fd) } != fd {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 /// Split off a child process connected by a socket pair. Call before any thread exists.
 pub fn fork_with(
     child: impl FnOnce(std::os::unix::net::UnixStream),
