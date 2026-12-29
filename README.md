@@ -80,9 +80,13 @@ Totals start counting when you install it. There is no history from before that.
 - **It tests its own lock.** If the test fails, it does not start.
 - **Docker is kept apart.** A separate process talks to Docker. It cannot open files, and its small, reviewed code knows only six fixed read requests. The kernel cannot check that last part, because it does not understand Docker requests.
 - **It writes only its own files:** two small history files, a note that says whether it may start, and the last scan results, which it keeps in RAM.
+- **It cannot take over the server.** The kernel limits it to half a processor core and 512 MB of memory, whatever goes wrong inside it. If the server ever runs out of memory, Usage Lens is ended first.
+- **It gives way.** Scans and container measurements pause while Docker answers slowly, the processor or memory is short, or something else is using the same hard disk.
 - **It gives up before it gets in the way.** If Docker, the server or Usage Lens itself does not respond for 90 seconds, it ends, says why on its page, and stays off, also after a reboot or an update. Choose **Yes** under **Settings > Usage Lens** to start it again. It cannot tell who caused the problem, only that there is one. A request Docker is already working on may still take a while to finish.
 
-One limit to know: like every Unraid plugin, its install and service scripts run as root. They touch only Usage Lens files.
+- **It does not come back after a crash.** If the server goes down while Usage Lens is scanning or measuring, it stays off until you choose **Yes** again. A power cut at such a moment looks the same.
+
+Two limits to know. Like every Unraid plugin, its install and service scripts run as root; they touch only Usage Lens files, and ask the kernel for the limits above. And those limits hold for Usage Lens, not for Docker: when you press **Measure containers**, the work is done by Docker itself. Usage Lens can only ask for one container at a time and stop asking.
 
 ## How it spares your disks
 
@@ -95,7 +99,7 @@ One limit to know: like every Unraid plugin, its install and service scripts run
 | What containers and volumes hold inside Docker | only when you ask | the disk that holds Docker, one container at a time, with rests |
 | Saving history | every 6 hours, and when it stops | none; one small write to the flash drive |
 
-Scans run at the lowest disk priority, wait for parity checks and the mover, and skip sleeping disks. Searches use the last scan, so they do not touch your disks.
+Scans run at the lowest disk priority, wait for parity checks, the mover and anything else that keeps a hard disk busy, and skip sleeping disks. Searches use the last scan, so they do not touch your disks.
 
 ## What the numbers mean
 

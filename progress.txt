@@ -158,3 +158,12 @@ Started: 2026-12-28
 - **Learnings for future iterations:**
   - A syntax check does not show that a page works. Whatever a user needs to recover must be run in a test.
 ---
+## 2026-12-29 - US-021, US-022, US-023, US-024 (more failsafes)
+- Codex audited what could still hurt a server; Claude chose. New: a control group with hard limits, a brake long before the 90 s, a note of heavy work that prevents a boot loop, and a 5 s limit for each request of a page.
+- Not done, on purpose: removing container measurements (only on request, now with a brake), PSI (off or missing in Unraid's kernels), io.weight (needs a scheduler Unraid does not use), another watchdog.
+- Files changed: rc.usagelens, off.php, api.php, usagelens.js, usagelens-tile.js, brake.rs, guard.rs, app.rs, store.rs, sys.rs, tests
+- **Learnings for future iterations:**
+  - Limits set from outside also hold for the bugs nobody has thought of. Prefer them to more code inside.
+  - A note that says "off" is also read while the daemon runs. Whoever shows it must know whether it is running.
+  - RAM file systems count for the control group of whoever wrote the file, so scans.bin is part of our 512 MB.
+---

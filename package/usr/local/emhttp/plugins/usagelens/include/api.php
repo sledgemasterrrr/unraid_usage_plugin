@@ -34,8 +34,18 @@ if ($socket === false) {
     $off = usagelens_off();
     exit(json_encode($off ? ['error' => $off[0], 'off' => true] : ['error' => 'the background service is not running.']));
 }
-stream_set_timeout($socket, 15);
+// All pages of Unraid share the same few PHP processes, so do not keep one waiting for long,
+// however slowly the answer comes.
+$end = microtime(true) + 5;
 fwrite($socket, $line);
-$reply = stream_get_contents($socket);
+$reply = '';
+while (!feof($socket)) {
+    $left = $end - microtime(true);
+    if ($left <= 0) {
+        fail('the background service took too long to answer.');
+    }
+    stream_set_timeout($socket, (int)$left, (int)(fmod($left, 1) * 1e6));
+    $reply .= fread($socket, 65536);
+}
 fclose($socket);
-echo $reply !== false && $reply !== '' ? $reply : json_encode(['error' => 'the background service did not answer.']);
+echo $reply !== '' ? $reply : json_encode(['error' => 'the background service did not answer.']);

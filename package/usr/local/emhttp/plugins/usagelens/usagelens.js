@@ -289,10 +289,14 @@
   const busy = () => document.hidden || root.contains(document.activeElement) && document.activeElement.matches('input, select, [tabindex]');
   async function start() {
     if (await poll()) await refresh();
-    let ticks = 0;
+    let ticks = 0, asking = false, quiet = 0;
     setInterval(async () => {
-      if (document.hidden) return;
+      // One question at a time, and fewer while there is no answer: the server may be in trouble.
+      if (document.hidden || asking || quiet-- > 0) return;
+      asking = true;
       const before = status, ok = await poll();
+      asking = false;
+      quiet = ok ? 0 : 2;
       // Searching and reading are not interrupted by background updates.
       if (ok && (!before || (++ticks % 6 === 0 && !busy() && ['overview', 'containers'].includes(state.tab)))) refresh();
     }, 10000);
