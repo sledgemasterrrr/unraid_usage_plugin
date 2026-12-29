@@ -118,3 +118,9 @@ Started: 2026-12-28
 - **Learnings for future iterations:**
   - Test pages with answers that fail and answers that arrive in the wrong order, not only with good ones.
 ---
+## 2026-12-29 - US-018 (released)
+- Published 2026.12.29. The downloaded package matches its checksum and the tag. Next: US-011 continues, a real server has not run this version yet.
+- Known and small: the Docker page can show an error for a moment when an answer arrives just after a failed /status request.
+- **Learnings for future iterations:**
+  - A check that also runs the old, bad request shows that the check can fail. Keep it.
+---
