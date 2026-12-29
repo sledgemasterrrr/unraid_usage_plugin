@@ -8,11 +8,16 @@ use std::collections::BTreeMap;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Query {
     Containers,
-    ContainersWithSize,
-    DiskUsage,
-    /// Files changed in a container's own layer.
+    /// One container with its main pid and what it wrote into its own layer. With btrfs and ZFS,
+    /// Docker finds that out by comparing every file of the container with its image.
+    Measure(ContainerId),
+    /// Docker knows these sizes, so this is cheap.
+    Images,
+    /// Docker adds up every file in every volume for this.
+    Volumes,
+    /// Files changed in a container's own layer. Costs as much as `Measure`.
     Changes(ContainerId),
-    /// Used only for the container's main pid.
+    /// Cheap. Used for the storage driver.
     Inspect(ContainerId),
 }
 
@@ -24,12 +29,13 @@ impl Query {
         let mut wire = [0; WIRE_LEN];
         wire[0] = match self {
             Self::Containers => 1,
-            Self::ContainersWithSize => 2,
-            Self::DiskUsage => 3,
+            Self::Measure(_) => 2,
+            Self::Images => 3,
             Self::Changes(_) => 4,
             Self::Inspect(_) => 5,
+            Self::Volumes => 6,
         };
-        if let Self::Changes(id) | Self::Inspect(id) = self {
+        if let Self::Measure(id) | Self::Changes(id) | Self::Inspect(id) = self {
             wire[1..].copy_from_slice(id.as_str().as_bytes());
         }
         wire
@@ -39,12 +45,13 @@ impl Query {
     pub fn decode(wire: &[u8; WIRE_LEN]) -> Option<Self> {
         let id = || ContainerId::parse(std::str::from_utf8(&wire[1..]).ok()?);
         Some(match wire[0] {
+            2 => Self::Measure(id()?),
             4 => Self::Changes(id()?),
             5 => Self::Inspect(id()?),
             _ if wire[1..].iter().any(|&b| b != 0) => return None,
             1 => Self::Containers,
-            2 => Self::ContainersWithSize,
-            3 => Self::DiskUsage,
+            3 => Self::Images,
+            6 => Self::Volumes,
             _ => return None,
         })
     }
@@ -52,8 +59,11 @@ impl Query {
     pub fn http_request(&self) -> String {
         let path = match self {
             Self::Containers => "/containers/json?all=1".into(),
-            Self::ContainersWithSize => "/containers/json?all=1&size=1".into(),
-            Self::DiskUsage => "/system/df".into(),
+            Self::Measure(id) => format!("/containers/{}/json?size=1", id.as_str()),
+            // Older versions of Docker ignore `type` and would measure everything at once. The
+            // version in the path makes them refuse instead.
+            Self::Images => "/v1.44/system/df?type=image".into(),
+            Self::Volumes => "/v1.44/system/df?type=volume&type=build-cache".into(),
             Self::Changes(id) => format!("/containers/{}/changes", id.as_str()),
             Self::Inspect(id) => format!("/containers/{}/json", id.as_str()),
         };
@@ -271,6 +281,24 @@ pub fn parse_pid(body: &[u8]) -> Result<Option<u32>, String> {
         .filter(|&p| p > 0))
 }
 
+/// What a container wrote into its own layer.
+pub fn parse_layer_bytes(body: &[u8]) -> Result<Option<u64>, String> {
+    Ok(json(body)?["SizeRw"].as_u64())
+}
+
+/// Whether Docker's storage keeps the changes of each container in a folder of its own, so that
+/// measuring them is quick. Anything unknown counts as slow.
+pub fn parse_quick_driver(body: &[u8]) -> Result<bool, String> {
+    let v = json(body)?;
+    let name = v["GraphDriver"]["Name"]
+        .as_str()
+        .or_else(|| v["Storage"]["RootFS"]["Snapshot"]["Name"].as_str());
+    Ok(matches!(
+        name,
+        Some("overlay2" | "overlayfs" | "fuse-overlayfs")
+    ))
+}
+
 fn safe_path(path: &str) -> bool {
     path.strip_prefix('/').is_some_and(|p| {
         p.split('/')
@@ -354,8 +382,9 @@ mod tests {
         let id = ContainerId::parse(&"a".repeat(64)).unwrap();
         for q in [
             Query::Containers,
-            Query::ContainersWithSize,
-            Query::DiskUsage,
+            Query::Measure(id.clone()),
+            Query::Images,
+            Query::Volumes,
             Query::Changes(id.clone()),
             Query::Inspect(id),
         ] {
@@ -412,6 +441,30 @@ mod tests {
     }
 
     #[test]
+    fn only_drivers_known_to_be_quick_count_as_quick() {
+        for (body, quick) in [
+            (json!({"GraphDriver":{"Name":"overlay2"}}), true),
+            (
+                json!({"Storage":{"RootFS":{"Snapshot":{"Name":"overlayfs"}}}}),
+                true,
+            ),
+            (json!({"GraphDriver":{"Name":"btrfs"}}), false),
+            (json!({"GraphDriver":{"Name":"zfs"}}), false),
+            (json!({"GraphDriver":null}), false),
+            (json!({}), false),
+        ] {
+            assert_eq!(
+                parse_quick_driver(body.to_string().as_bytes()),
+                Ok(quick),
+                "{body}"
+            );
+        }
+        assert_eq!(parse_layer_bytes(br#"{"SizeRw":5}"#), Ok(Some(5)));
+        assert_eq!(parse_layer_bytes(br#"{"SizeRw":-1}"#), Ok(None));
+        assert_eq!(parse_layer_bytes(b"{}"), Ok(None));
+    }
+
+    #[test]
     fn usage_schemas_and_unknown_refcounts() {
         let images = json!([{"Id":"i","RepoTags":null,"Size":42,"SharedSize":1,"Containers":0},{"Id":"unknown","Containers":-1}]);
         let volumes = json!([{"Name":"v","UsageData":{"Size":30,"RefCount":1}},{"Name":"missing"}]);
@@ -457,7 +510,11 @@ mod tests {
                 .map(|b| char::from(b"0123456789abcdef"[usize::from(b % 16)]))
                 .collect();
             let id = ContainerId::parse(&id).unwrap();
-            for query in [Query::Changes(id.clone()), Query::Inspect(id)] {
+            for query in [
+                Query::Measure(id.clone()),
+                Query::Changes(id.clone()),
+                Query::Inspect(id),
+            ] {
                 let mut wire = query.encode();
                 assert_eq!(Query::decode(&wire), Some(query));
                 let i = usize::from(rng.next().unwrap()) % WIRE_LEN;

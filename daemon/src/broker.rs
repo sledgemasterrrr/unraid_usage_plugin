@@ -13,7 +13,7 @@ use std::time::Duration;
 
 const SOCKET: &str = "/var/run/docker.sock";
 const MAX_REPLY: u64 = 16 << 20;
-/// `system/df` can take minutes on a large docker.img.
+/// Measuring one large container can take minutes with btrfs or ZFS.
 const TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Body of the broker process. Returns when the daemon goes away.

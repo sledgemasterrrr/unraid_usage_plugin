@@ -58,9 +58,20 @@ jobs:
         with:
           name: package
           path: dist/
+  large-docker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          rustup toolchain install stable --profile minimal -t x86_64-unknown-linux-musl
+          sudo apt-get update -q && sudo apt-get install -yq btrfs-progs socat jq
+          cargo build --release --locked --target x86_64-unknown-linux-musl
+      - name: Many containers on btrfs must not slow the server down
+        run: sudo CI=true tests/large-docker.sh target/x86_64-unknown-linux-musl/release/usagelensd
   release:
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [check, lock-down, package]
+    needs: [check, lock-down, package, large-docker]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

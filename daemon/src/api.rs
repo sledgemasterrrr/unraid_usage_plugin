@@ -148,7 +148,7 @@ pub fn handle(app: &App, request: &str) -> Result<Value, String> {
             Ok(json!({ "ok": true }))
         }
         ("POST", "/docker") => {
-            app.request_docker_refresh();
+            app.request_docker(p.text("stop") == Some("1"));
             Ok(json!({ "ok": true }))
         }
         _ => Err("unknown request".into()),

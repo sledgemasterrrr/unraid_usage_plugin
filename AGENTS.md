@@ -25,6 +25,7 @@ This repository is public: no personal details, server names or real file names,
 - `./check.sh`: format, lint (this machine and Linux), unit tests, shell, web, forbidden patterns. CI runs the same file.
 - `daemon/tests/sandbox.rs`: the lock on a real kernel. Needs root on Linux, so CI only.
 - `tests/integration.sh`: real disks and Docker, end to end. It formats images and mounts under `/mnt`: CI only, never a real server.
+- `tests/large-docker.sh`: 79 containers on btrfs must not slow Docker down. CI only.
 - `cargo +nightly fuzz run docker|history|text`: after changing a parser.
 
 ## Where things are

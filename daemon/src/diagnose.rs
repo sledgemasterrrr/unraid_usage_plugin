@@ -480,7 +480,7 @@ fn fullness(facts: &Facts, out: &mut Vec<Finding>) {
         size(layers),
         size(logs)
     ));
-    f.fix = vec!["Open Docker > Container Size. Check the largest writable layers and logs, then correct their path mappings or enable log rotation.".into(),
+    f.fix = vec!["On this page, press Measure containers. Check the largest writable layers and logs, then correct their path mappings or enable log rotation.".into(),
         "If space is still tight, back up app data. In Settings > Docker, disable Docker and Apply, increase the Docker vDisk size if the host has space, then enable Docker and Apply.".into()];
     df(&mut f);
     out.push(f);

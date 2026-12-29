@@ -13,7 +13,7 @@
 
 Usage Lens is an Unraid plugin that shows what is using your storage, which containers read and write the most, and which ones save files in the wrong place. It suggests fixes, but it cannot change or delete your files.
 
-> **First release.** It is tested automatically on Linux with real disks and Docker, but has not yet run on a real Unraid server. Please report problems under [Issues](https://github.com/sledgemasterrrr/unraid_usage_plugin/issues).
+> **Early version.** It is tested automatically on Linux with real disks and Docker. Its first run on a real Unraid server showed that measuring many containers at once could make the server hang for a while; since 2026.12.29 that no longer happens by itself. Please report problems under [Issues](https://github.com/sledgemasterrrr/unraid_usage_plugin/issues).
 
 ![Overview page with graphs of space used, data added and removed, and disk traffic](docs/images/overview.png)
 
@@ -67,7 +67,7 @@ You need Unraid 6.12 or newer.
    https://github.com/sledgemasterrrr/unraid_usage_plugin/releases/latest/download/usagelens.plg
    ```
 
-3. Open the **Usage Lens** tab at the top of the page. The tile is on the **Dashboard**, and settings are under **Settings > Usage Lens**.
+3. Open the **Usage** tab at the top of the page. The tile is on the **Dashboard**, and settings are under **Settings > Usage Lens**.
 
 Totals start counting when you install it. There is no history from before that.
 
@@ -77,7 +77,7 @@ Totals start counting when you install it. There is no history from before that.
 
 - **The Linux kernel enforces it.** When it starts, the program gives up root and asks the kernel to block every call that could change or delete files or start programs. This cannot be undone while it runs.
 - **It tests its own lock.** If the test fails, it does not start.
-- **Docker is kept apart.** A separate process talks to Docker. It cannot open files, and its small, reviewed code knows only five fixed read requests. The kernel cannot check that last part, because it does not understand Docker requests.
+- **Docker is kept apart.** A separate process talks to Docker. It cannot open files, and its small, reviewed code knows only six fixed read requests. The kernel cannot check that last part, because it does not understand Docker requests.
 - **It writes only its own files:** two small history files, and the last scan results, which it keeps in RAM.
 
 One limit to know: like every Unraid plugin, its install and service scripts run as root. They touch only Usage Lens files.
@@ -89,7 +89,9 @@ One limit to know: like every Unraid plugin, its install and service scripts run
 | Free space | every 5 minutes | none, the kernel already knows it |
 | Container and disk traffic | every minute | none, the kernel already counts it |
 | Folder sizes | once a day, at a time you choose | file names and sizes, never contents |
-| Docker sizes | every 6 hours, or when you ask | only the disk that holds Docker |
+| Image and log sizes | every 6 hours | almost none, Docker already knows them |
+| Container sizes | every 6 hours; with btrfs or ZFS storage only when you ask | the disk that holds Docker, one container at a time, with rests |
+| Volume sizes | only when you ask | the disk that holds Docker |
 | Saving history | every 6 hours, and when it stops | none; one small write to the flash drive |
 
 Scans run at the lowest disk priority, wait for parity checks and the mover, and skip sleeping disks. Searches use the last scan, so they do not touch your disks.

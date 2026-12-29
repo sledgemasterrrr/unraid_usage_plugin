@@ -165,7 +165,7 @@ pub struct VolumeUse {
     pub containers: u64,
 }
 
-/// Result of `GET /system/df`.
+/// From `GET /system/df`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct DockerUsage {
     pub layers_bytes: u64,

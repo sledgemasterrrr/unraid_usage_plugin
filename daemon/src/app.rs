@@ -14,14 +14,16 @@ use crate::{scan, sys, unraid};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SAMPLE_SECS: Time = 60;
 const SPACE_SECS: Time = 300;
 const DOCKER_DETAIL_SECS: Time = 6 * 3600;
-const DOCKER_RETRY_SECS: Time = 600;
+const DOCKER_RETRY_SECS: Time = 3600;
+/// No measuring by itself while Docker and its containers may still be starting.
+const DOCKER_QUIET_SECS: Time = 600;
 const FINDINGS_SECS: Time = 600;
 /// Look inside a container's own layer only when it is at least this big.
 const INSPECT_LAYER_BYTES: u64 = 200 << 20;
@@ -34,6 +36,9 @@ const PARITY: u8 = 1;
 const MOVER: u8 = 2;
 /// Folders smaller than this are not tracked over time.
 const GROWTH_FLOOR: u64 = 1 << 30;
+/// Values of `App::docker_request`.
+const MEASURE: u8 = 1;
+const STOP: u8 = 2;
 /// Pause after a scan that did not finish, before trying that disk again by itself.
 const SCAN_RETRY: Duration = Duration::from_secs(3600);
 const DOCKER_ROOT: &str = "/var/lib/docker";
@@ -59,9 +64,30 @@ pub struct DockerState {
     pub offline: Option<String>,
     /// Why the last measurement failed. Older sizes stay visible.
     pub measure_error: Option<String>,
-    /// When sizes were last measured.
+    /// When the containers were last measured, all of them.
     pub measured: Time,
-    pub measuring: bool,
+    /// While measuring: how many containers are done, and how many there are.
+    pub measuring: Option<(usize, usize)>,
+    /// Docker compares whole containers to measure them (btrfs, ZFS). That can slow down the
+    /// whole server, so it happens only when somebody asks for it.
+    pub slow: bool,
+    /// Volumes and build cache are measured only on request.
+    pub volumes_measured: Time,
+}
+
+/// When the Docker worker does what next.
+struct DockerPlan {
+    detail: Time,
+    findings: Time,
+}
+
+impl DockerPlan {
+    fn new(now: Time) -> Self {
+        Self {
+            detail: now + DOCKER_QUIET_SECS,
+            findings: 0,
+        }
+    }
 }
 
 enum ScanResult {
@@ -91,7 +117,8 @@ pub struct App {
     hold: AtomicU8,
     /// 0 = none, 1 = awake disks, 2 = all disks.
     scan_request: AtomicU8,
-    docker_request: AtomicBool,
+    /// 0 = none, [`MEASURE`] or [`STOP`].
+    docker_request: AtomicU8,
 }
 
 pub fn now() -> Time {
@@ -126,7 +153,7 @@ impl App {
             }),
             hold: AtomicU8::new(0),
             scan_request: AtomicU8::new(0),
-            docker_request: AtomicBool::new(false),
+            docker_request: AtomicU8::new(0),
         }
     }
 
@@ -138,8 +165,10 @@ impl App {
         self.scan_request.store(if wake { 2 } else { 1 }, Relaxed);
     }
 
-    pub fn request_docker_refresh(&self) {
-        self.docker_request.store(true, Relaxed);
+    /// Measure every container now, or stop doing so.
+    pub fn request_docker(&self, stop: bool) {
+        self.docker_request
+            .store(if stop { STOP } else { MEASURE }, Relaxed);
     }
 
     // ------------------------------------------------------------ sampling
@@ -512,49 +541,50 @@ impl App {
     // ------------------------------------------------------------ docker
 
     pub fn run_docker(&self, mut client: Client) {
-        let (mut next_detail, mut next_findings) = (0, 0);
+        let mut plan = DockerPlan::new(now());
         while !sys::stopping() {
             if !broker::docker_present() {
                 self.state().docker = DockerState {
                     offline: Some("Docker is not running.".into()),
                     ..DockerState::default()
                 };
-                next_detail = 0;
+                plan = DockerPlan::new(now());
                 nap(15);
                 continue;
             }
-            let now = now();
-            let asked = self.docker_request.swap(false, Relaxed);
-            // As above: a clock set backwards must not silence us.
-            next_detail = next_detail.min(now + DOCKER_DETAIL_SECS);
-            next_findings = next_findings.min(now + FINDINGS_SECS);
-            let listed = self.list_containers(&mut client);
-            let reachable = listed.is_ok();
-            self.state().docker.offline = listed.err();
-            if reachable && (asked || now >= next_detail) {
-                self.state().docker.measuring = true;
-                let result = self.measure_docker(&mut client);
-                next_findings = 0;
-                next_detail = now
-                    + if result.is_ok() {
-                        DOCKER_DETAIL_SECS
-                    } else {
-                        DOCKER_RETRY_SECS
-                    };
-                let mut state = self.state();
-                state.docker.measuring = false;
-                state.docker.measure_error = result.err();
-            }
-            if now >= next_findings {
-                next_findings = now + FINDINGS_SECS;
-                self.refresh_findings();
-            }
+            self.docker_round(&mut client, &mut plan, now());
             for _ in 0..SAMPLE_SECS {
-                if self.docker_request.load(Relaxed) {
+                if self.docker_request.load(Relaxed) != 0 {
                     break;
                 }
                 nap(1);
             }
+        }
+    }
+
+    fn docker_round(&self, client: &mut Client, plan: &mut DockerPlan, now: Time) {
+        let asked = self.docker_request.swap(0, Relaxed) == MEASURE;
+        // As above: a clock set backwards must not silence us.
+        plan.detail = plan.detail.min(now + DOCKER_DETAIL_SECS);
+        plan.findings = plan.findings.min(now + FINDINGS_SECS);
+        let listed = self.list_containers(client);
+        let reachable = listed.is_ok();
+        self.state().docker.offline = listed.err();
+        if reachable && (asked || now >= plan.detail) {
+            let result = self.measure_docker(client, asked);
+            plan.findings = 0;
+            let pause = match result {
+                Ok(()) => DOCKER_DETAIL_SECS,
+                Err(_) => DOCKER_RETRY_SECS,
+            };
+            plan.detail = now + pause;
+            let mut state = self.state();
+            state.docker.measuring = None;
+            state.docker.measure_error = result.err();
+        }
+        if now >= plan.findings {
+            plan.findings = now + FINDINGS_SECS;
+            self.refresh_findings();
         }
     }
 
@@ -565,23 +595,17 @@ impl App {
             let before = state.docker.containers.iter().find(|old| old.id == c.id);
             c.layer_bytes = before.and_then(|old| old.layer_bytes);
         }
+        let exists = |id: &ContainerId| containers.iter().any(|c| c.id == *id);
+        state.docker.layers.retain(|id, _| exists(id));
+        state.docker.logs.retain(|id, _| exists(id));
         state.docker.containers = containers;
         Ok(())
     }
 
-    fn measure_docker(&self, client: &mut Client) -> Result<(), String> {
-        let containers = docker::parse_containers(&client.ask(&Query::ContainersWithSize)?)?;
-        let usage = docker::parse_usage(&client.ask(&Query::DiskUsage)?)?;
-        let mut layers = HashMap::new();
-        for c in containers
-            .iter()
-            .filter(|c| c.layer_bytes >= Some(INSPECT_LAYER_BYTES))
-        {
-            // A container removed meanwhile is not an error for the others.
-            if let Ok(entries) = self.inspect_layer(client, c) {
-                layers.insert(c.id.clone(), entries);
-            }
-        }
+    /// First what Docker already knows. Then the containers, one at a time and with rests, if
+    /// that is quick or somebody asked for it.
+    fn measure_docker(&self, client: &mut Client, asked: bool) -> Result<(), String> {
+        let containers = self.state().docker.containers.clone();
         let logs = containers
             .iter()
             .map(|c| (c.id.clone(), log_bytes(&c.id)))
@@ -594,19 +618,135 @@ impl App {
             .any(|(point, _, source)| {
                 point == Path::new(DOCKER_ROOT) && source.starts_with("/dev/loop")
             });
-        let mut state = self.state();
-        state.docker.containers = containers;
-        state.docker.usage = Some(usage);
-        state.docker.layers = layers;
-        state.docker.logs = logs;
-        state.docker.is_image = is_image;
-        state.docker.measured = now();
+        // All containers share one driver. One that was removed meanwhile does not answer.
+        let slow = !containers.is_empty()
+            && !containers
+                .iter()
+                .find_map(|c| client.ask(&Query::Inspect(c.id.clone())).ok())
+                .is_some_and(|body| docker::parse_quick_driver(&body) == Ok(true));
+        {
+            let mut state = self.state();
+            state.docker.logs = logs;
+            state.docker.is_image = is_image;
+            state.docker.slow = slow;
+        }
+        let images = client
+            .ask(&Query::Images)
+            .and_then(|body| docker::parse_usage(&body));
+        let failed = match images {
+            Ok(images) => {
+                let mut state = self.state();
+                let usage = state.docker.usage.get_or_insert_default();
+                usage.layers_bytes = images.layers_bytes;
+                usage.images = images.images;
+                None
+            }
+            Err(e) => Some(format!("sizes of images: {e}")),
+        };
+        if asked || !slow {
+            self.measure_containers(client, containers)?;
+        }
+        if asked && self.docker_request.load(Relaxed) != STOP {
+            let volumes = docker::parse_usage(&client.ask(&Query::Volumes)?)?;
+            let mut state = self.state();
+            state.docker.volumes_measured = now();
+            let usage = state.docker.usage.get_or_insert_default();
+            usage.volumes = volumes.volumes;
+            usage.build_cache_bytes = volumes.build_cache_bytes;
+        }
+        failed.map_or(Ok(()), Err)
+    }
+
+    fn measure_containers(
+        &self,
+        client: &mut Client,
+        mut containers: Vec<Container>,
+    ) -> Result<(), String> {
+        // The likeliest culprits first, in case somebody stops this half-way.
+        let written = self.docker_writes();
+        containers.sort_by_key(|c| std::cmp::Reverse(written.get(&c.name).copied()));
+        let total = containers.len();
+        let mut listed = Instant::now();
+        let mut answered = total == 0;
+        let mut problem = None;
+        for (done, c) in containers.iter().enumerate() {
+            self.state().docker.measuring = Some((done, total));
+            let began = Instant::now();
+            match self.measure_container(client, c) {
+                Ok(()) => answered = true,
+                // A container removed meanwhile is not an error for the others.
+                Err(e) => problem = Some(e),
+            }
+            if !self.rest(began.elapsed()) {
+                return Ok(());
+            }
+            // The traffic counters need to know about new containers.
+            if listed.elapsed() >= Duration::from_secs(SAMPLE_SECS as u64) {
+                self.list_containers(client)?;
+                listed = Instant::now();
+            }
+        }
+        if !answered {
+            return Err(problem.unwrap_or_default());
+        }
+        self.state().docker.measured = now();
         Ok(())
     }
 
-    fn inspect_layer(&self, client: &mut Client, c: &Container) -> Result<Vec<LayerEntry>, String> {
+    fn measure_container(&self, client: &mut Client, c: &Container) -> Result<(), String> {
+        let body = client.ask(&Query::Measure(c.id.clone()))?;
+        let bytes = docker::parse_layer_bytes(&body)?;
+        let layer = if bytes >= Some(INSPECT_LAYER_BYTES) {
+            Some(self.inspect_layer(client, c, docker::parse_pid(&body)?)?)
+        } else {
+            None
+        };
+        let mut state = self.state();
+        if let Some(known) = state.docker.containers.iter_mut().find(|k| k.id == c.id) {
+            known.layer_bytes = bytes;
+        }
+        match layer {
+            Some(entries) => drop(state.docker.layers.insert(c.id.clone(), entries)),
+            None => drop(state.docker.layers.remove(&c.id)),
+        }
+        Ok(())
+    }
+
+    /// Bytes each container wrote into Docker's own storage in the last 24 hours.
+    fn docker_writes(&self) -> HashMap<String, u64> {
+        let now = now();
+        let day = Range {
+            from: now - 86_400,
+            to: now + 1,
+        };
+        let report = self.state().history.report(day, 1);
+        let writes = report.containers.into_iter();
+        writes.map(|c| (c.name, c.value.docker.write)).collect()
+    }
+
+    /// Leave Docker and the disk alone for as long as they were just kept busy. `false` if
+    /// somebody asked to stop.
+    fn rest(&self, busy: Duration) -> bool {
+        let until = Instant::now() + busy;
+        loop {
+            if sys::stopping() || self.docker_request.load(Relaxed) == STOP {
+                return false;
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return true;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(200)));
+        }
+    }
+
+    fn inspect_layer(
+        &self,
+        client: &mut Client,
+        c: &Container,
+        pid: Option<u32>,
+    ) -> Result<Vec<LayerEntry>, String> {
         let paths = docker::parse_changes(&client.ask(&Query::Changes(c.id.clone()))?)?;
-        let pid = docker::parse_pid(&client.ask(&Query::Inspect(c.id.clone()))?)?;
         // Seen through the container's own root, so this works with every storage driver.
         let root = pid.map(|pid| self.roots.proc.join(pid.to_string()).join("root"));
         let mut size_of = |path: &str| {
@@ -968,6 +1108,102 @@ mod tests {
             app.forget_other_disks();
             assert_eq!(app.state().scans.len(), kept);
         }
+    }
+
+    const GIB: usize = 1 << 30;
+
+    /// Docker as the broker shows it, with `count` containers. Returns what it was asked.
+    fn fake_docker(driver: &'static str, count: usize) -> (Client, Arc<Mutex<Vec<Query>>>) {
+        use std::io::{Read, Write};
+        let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = asked.clone();
+        std::thread::spawn(move || {
+            let mut wire = [0; docker::WIRE_LEN];
+            while theirs.read_exact(&mut wire).is_ok() {
+                let query = Query::decode(&wire).unwrap();
+                let body = match &query {
+                    Query::Containers => {
+                        let one = |i| serde_json::json!({"Id": format!("{i:064x}"), "Names": [format!("/c{i}")], "State": "running"});
+                        serde_json::Value::from((0..count).map(one).collect::<Vec<_>>())
+                    }
+                    Query::Measure(id) => {
+                        let first = id.as_str().ends_with("00");
+                        serde_json::json!({"SizeRw": if first { GIB } else { 1000 }, "State": {"Running": false}})
+                    }
+                    Query::Inspect(_) => serde_json::json!({"GraphDriver": {"Name": driver}}),
+                    Query::Images => serde_json::json!({"LayersSize": 42}),
+                    Query::Volumes => {
+                        serde_json::json!({"Volumes": [{"Name": "v", "UsageData": {"Size": 7, "RefCount": 1}}]})
+                    }
+                    Query::Changes(_) => serde_json::json!([{"Path": "/download/x", "Kind": 1}]),
+                };
+                log.lock().unwrap().push(query);
+                let reply = format!("HTTP/1.0 200 OK\r\n\r\n{body}");
+                theirs.write_all(&[0]).unwrap();
+                theirs
+                    .write_all(&(reply.len() as u32).to_le_bytes())
+                    .unwrap();
+                theirs.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        (Client::new(ours), asked)
+    }
+
+    fn heavy(asked: &Mutex<Vec<Query>>) -> usize {
+        let light =
+            |q: &&Query| !matches!(q, Query::Measure(_) | Query::Changes(_) | Query::Volumes);
+        let asked = asked.lock().unwrap();
+        asked.len() - asked.iter().filter(light).count()
+    }
+
+    #[test]
+    fn a_large_docker_is_never_measured_unasked_if_that_is_slow() {
+        for (driver, unasked) in [("btrfs", 0), ("zfs", 0), ("new", 0), ("overlay2", 80)] {
+            let app = App::new(Config::default(), Roots::default(), History::default());
+            let (mut client, asked) = fake_docker(driver, 79);
+            let start = now();
+            let mut plan = DockerPlan::new(start);
+            // The first minutes, when everything is still starting.
+            for minute in 0..10 {
+                app.docker_round(&mut client, &mut plan, start + minute * 60);
+            }
+            assert_eq!(heavy(&asked), 0, "{driver}");
+            assert_eq!(asked.lock().unwrap().len(), 10, "{driver}");
+            app.docker_round(&mut client, &mut plan, start + 600);
+            app.docker_round(&mut client, &mut plan, start + 660);
+            assert_eq!(heavy(&asked), unasked, "{driver}");
+            let docker = app.state().docker.clone();
+            assert_eq!(docker.slow, unasked == 0, "{driver}");
+            assert_eq!(docker.usage.unwrap().layers_bytes, 42, "{driver}");
+        }
+    }
+
+    #[test]
+    fn measuring_on_request_covers_everything_and_can_be_stopped() {
+        let app = App::new(Config::default(), Roots::default(), History::default());
+        let (mut client, asked) = fake_docker("btrfs", 79);
+        let mut plan = DockerPlan::new(now());
+        app.request_docker(false);
+        app.docker_round(&mut client, &mut plan, now());
+        assert_eq!(heavy(&asked), 79 + 1 + 1); // one container is large enough to look inside
+        let docker = app.state().docker.clone();
+        assert!(docker.measured > 0 && docker.measuring.is_none());
+        assert!(docker.containers.iter().all(|c| c.layer_bytes.is_some()));
+        assert_eq!(docker.layers.len(), 1);
+        assert_eq!(docker.usage.unwrap().volumes.len(), 1);
+
+        let app = Arc::new(App::new(
+            Config::default(),
+            Roots::default(),
+            History::default(),
+        ));
+        let (mut client, asked) = fake_docker("btrfs", 1);
+        app.list_containers(&mut client).unwrap();
+        app.request_docker(true);
+        app.measure_docker(&mut client, true).unwrap();
+        assert!(heavy(&asked) <= 2); // the container it was busy with, but nothing after it
+        assert_eq!(app.state().docker.measured, 0);
     }
 
     #[test]

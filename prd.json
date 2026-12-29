@@ -267,6 +267,24 @@
       "priority": 17,
       "passes": false,
       "notes": "Submitting needs the owner's account, two-factor login on GitHub, and a support link (a forum topic is usual)."
+    },
+    {
+      "id": "US-018",
+      "title": "Measuring Docker never makes the server hang",
+      "description": "As the owner of a server with many containers on btrfs, I want Usage Lens to leave Docker alone unless I ask, so that nothing hangs.",
+      "acceptanceCriteria": [
+        "Nothing is measured in the first 10 minutes",
+        "With btrfs, ZFS or an unknown storage driver, containers are measured only on request",
+        "Containers are measured one at a time, with rests, and this can be stopped",
+        "With 79 containers on btrfs, docker ps keeps answering within 2 seconds after the start",
+        "The page says why sizes are missing and warns before a slow measurement",
+        "Seen in a light and a dark theme",
+        "./check.sh passes",
+        "CI is green on the commit"
+      ],
+      "priority": 18,
+      "passes": false,
+      "notes": "Found on the first real server (Unraid 7.3.2, 79 containers, 97 images, btrfs): the web interface hung for minutes after the installation."
     }
   ]
 }
