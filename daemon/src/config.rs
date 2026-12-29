@@ -47,7 +47,9 @@ impl Config {
     pub fn parse(text: &str) -> Self {
         let mut c = Self::default();
         for line in text.lines() {
-            let Some((key, value)) = line.split_once('=') else { continue };
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
             let value = value.trim().trim_matches('"');
             let number = |lo: i64, hi: i64| value.parse::<i64>().ok().map(|n| n.clamp(lo, hi));
             match key.trim() {
@@ -67,10 +69,16 @@ impl Config {
                     }
                 }
                 "WAKE_DISKS" => c.wake_disks = value == "yes",
-                "MIN_FILE_MB" => c.min_file_mb = number(10, 100_000).map_or(c.min_file_mb, |n| n as u64),
+                "MIN_FILE_MB" => {
+                    c.min_file_mb = number(10, 100_000).map_or(c.min_file_mb, |n| n as u64)
+                }
                 "EXCLUDE" => {
                     let clean = |p: &str| PathBuf::from(p.trim().trim_matches('/'));
-                    c.exclude = value.split(',').map(clean).filter(|p| !p.as_os_str().is_empty()).collect();
+                    c.exclude = value
+                        .split(',')
+                        .map(clean)
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .collect();
                 }
                 "ESTIMATE_SHARES" => c.estimate_shares = value != "no",
                 "FLUSH_HOURS" => c.flush_hours = number(1, 24).unwrap_or(c.flush_hours),
@@ -102,8 +110,14 @@ mod tests {
         let c = Config::parse(
             "SCAN=\"weekly\"\nSCAN_HOUR=\"99\"\nMIN_FILE_MB=\"abc\"\nEXCLUDE=\"/system/docker/, isos ,\"\nWAKE_DISKS=\"yes\"\n=\n\"",
         );
-        assert_eq!((c.schedule, c.scan_hour, c.min_file_mb), (Schedule::Weekly, 23, 100));
-        assert_eq!(c.exclude, [PathBuf::from("system/docker"), PathBuf::from("isos")]);
+        assert_eq!(
+            (c.schedule, c.scan_hour, c.min_file_mb),
+            (Schedule::Weekly, 23, 100)
+        );
+        assert_eq!(
+            c.exclude,
+            [PathBuf::from("system/docker"), PathBuf::from("isos")]
+        );
         assert!(c.wake_disks);
         assert_eq!(Config::parse(""), Config::default());
     }
@@ -112,10 +126,26 @@ mod tests {
     fn next_scan_lands_on_the_chosen_hour() {
         let c = Config::default();
         let midnight = 1_800_000_000 - 8 * 3600;
-        assert_eq!(c.next_scan(midnight + 5 * 3600, 0), Some(midnight + DAY + 5 * 3600));
+        assert_eq!(
+            c.next_scan(midnight + 5 * 3600, 0),
+            Some(midnight + DAY + 5 * 3600)
+        );
         // A scan done by hand in the evening does not cause another one a few hours later.
-        assert_eq!(c.next_scan(midnight + 20 * 3600, 0), Some(midnight + 2 * DAY + 5 * 3600));
-        assert_eq!(c.next_scan(midnight + 5 * 3600, 7200), Some(midnight + DAY + 3 * 3600));
-        assert_eq!(Config { schedule: Schedule::Manual, ..c }.next_scan(0, 0), None);
+        assert_eq!(
+            c.next_scan(midnight + 20 * 3600, 0),
+            Some(midnight + 2 * DAY + 5 * 3600)
+        );
+        assert_eq!(
+            c.next_scan(midnight + 5 * 3600, 7200),
+            Some(midnight + DAY + 3 * 3600)
+        );
+        assert_eq!(
+            Config {
+                schedule: Schedule::Manual,
+                ..c
+            }
+            .next_scan(0, 0),
+            None
+        );
     }
 }

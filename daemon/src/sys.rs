@@ -39,7 +39,35 @@ pub fn fs_space(path: &Path) -> Option<(u64, u64)> {
         st.assume_init()
     };
     let block = st.f_bsize as u64;
-    Some((block.checked_mul(st.f_blocks)?, block.checked_mul(st.f_bavail)?))
+    Some((
+        block.checked_mul(st.f_blocks)?,
+        block.checked_mul(st.f_bavail)?,
+    ))
+}
+
+/// (from when, offset) for each change of the UTC offset between two moments.
+pub fn offset_changes(from: Time, to: Time, offset_at: &dyn Fn(Time) -> i64) -> Vec<(Time, i64)> {
+    const STEP: Time = 7 * 86_400; // no zone changes twice in a week
+    let mut out = vec![(from, offset_at(from))];
+    let mut t = from;
+    while t < to {
+        let next = (t + STEP).min(to);
+        let (before, after) = (offset_at(t), offset_at(next));
+        if before != after {
+            let (mut low, mut high) = (t, next);
+            while high - low > 1 {
+                let middle = low + (high - low) / 2;
+                if offset_at(middle) == before {
+                    low = middle;
+                } else {
+                    high = middle;
+                }
+            }
+            out.push((high, after));
+        }
+        t = next;
+    }
+    out
 }
 
 /// The server's UTC offset in seconds at the given moment (daylight saving included).
@@ -69,8 +97,44 @@ pub fn lowest_priority() {
 #[cfg(not(target_os = "linux"))]
 pub fn lowest_priority() {}
 
+/// Close every descriptor we were started with except the standard three, and point those at
+/// `/dev/null`. Only stderr may stay as it is, if it is a pipe, a socket or a terminal. The lock stops us from opening files for writing, so nothing
+/// writable may be handed in through the back door either. Call first, before opening anything.
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+pub fn drop_inherited_files() -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    #[cfg(target_os = "linux")]
+    // SAFETY: no Rust object owns a descriptor yet, so none is closed behind its back.
+    if unsafe { libc::syscall(libc::SYS_close_range, 3, libc::c_uint::MAX, 0) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let null = std::fs::File::open("/dev/null")?;
+    let null_out = std::fs::OpenOptions::new().write(true).open("/dev/null")?;
+    let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: `st` is a valid out-pointer, and zeroed memory is a valid `stat`.
+    let (kind, is_terminal) = unsafe {
+        libc::fstat(2, st.as_mut_ptr());
+        (
+            st.assume_init().st_mode & libc::S_IFMT,
+            libc::isatty(2) == 1,
+        )
+    };
+    let keep_errors = kind == libc::S_IFIFO || kind == libc::S_IFSOCK || is_terminal;
+    let last = if keep_errors { 1 } else { 2 };
+    for fd in 0..=last {
+        let null = if fd == 0 { &null } else { &null_out };
+        // SAFETY: replaces a standard stream with a valid descriptor.
+        if unsafe { libc::dup2(null.as_raw_fd(), fd) } != fd {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 /// Split off a child process connected by a socket pair. Call before any thread exists.
-pub fn fork_with(child: impl FnOnce(std::os::unix::net::UnixStream)) -> std::io::Result<std::os::unix::net::UnixStream> {
+pub fn fork_with(
+    child: impl FnOnce(std::os::unix::net::UnixStream),
+) -> std::io::Result<std::os::unix::net::UnixStream> {
     let (ours, theirs) = std::os::unix::net::UnixStream::pair()?;
     // SAFETY: single-threaded at this point, so the child may run arbitrary code.
     match unsafe { libc::fork() } {
@@ -81,5 +145,26 @@ pub fn fork_with(child: impl FnOnce(std::os::unix::net::UnixStream)) -> std::io:
             std::process::exit(0)
         }
         _ => Ok(ours),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offset_changes_are_found_to_the_second() {
+        let summer = |t: Time| {
+            if (1_000_003..9_000_001).contains(&t) {
+                7200
+            } else {
+                3600
+            }
+        };
+        assert_eq!(
+            offset_changes(0, 20_000_000, &summer),
+            [(0, 3600), (1_000_003, 7200), (9_000_001, 3600)]
+        );
+        assert_eq!(offset_changes(5, 5, &summer), [(5, 3600)]);
     }
 }

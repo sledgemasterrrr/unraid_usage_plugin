@@ -1,0 +1,272 @@
+{
+  "project": "Usage Lens",
+  "branchName": "first-release",
+  "description": "Read-only Unraid plugin: what uses the storage, which containers cause the traffic, and which save files in the wrong place. Requirements: tasks/prd-usage-lens.md",
+  "userStories": [
+    {
+      "id": "US-001",
+      "title": "The kernel blocks every change",
+      "description": "As the owner of a server, I want the program to be unable to delete or change anything, so that a bug cannot cost me data.",
+      "acceptanceCriteria": [
+        "After start-up both processes run without root, with no_new_privs and a seccomp allowlist",
+        "daemon/tests/sandbox.rs passes as root on a real kernel: write, rename, delete, exec and connect are refused",
+        "If the lock cannot be set, the program does not start",
+        "End-to-end run: names, sizes, owners and all time stamps on both disks are identical before and after",
+        "./check.sh passes",
+        "CI is green on the commit"
+      ],
+      "priority": 1,
+      "passes": false,
+      "notes": "Built. Waiting for a green end-to-end run on the current commit."
+    },
+    {
+      "id": "US-002",
+      "title": "Starting and stopping cannot harm the server",
+      "description": "As the owner, I want the scripts that run as root to be safe, so that the array always starts and stops.",
+      "acceptanceCriteria": [
+        "Four starts at once leave one daemon and one broker",
+        "Planted links, hard links and folders in /var/run/usagelens are refused and their targets unchanged",
+        "A folder the caller had open on a disk is not kept open; both disks unmount after stop",
+        "Stop returns within 12 seconds, or 20 if a restart is busy",
+        "./check.sh passes",
+        "CI is green on the commit"
+      ],
+      "priority": 2,
+      "passes": false,
+      "notes": "Built. Waiting for a green end-to-end run on the current commit."
+    },
+    {
+      "id": "US-003",
+      "title": "Space added and removed over time",
+      "description": "As a user, I want to see GB added and removed today, this week, month, year and between two dates, so that I know how fast my storage fills.",
+      "acceptanceCriteria": [
+        "Tile and Overview offer Today, Week, Month, Year and a custom range",
+        "200 MB added to a disk shows as 180 to 260 MB added today",
+        "Moving files between disks while the mover runs is not counted",
+        "Totals survive a restart and a crash",
+        "Page looked at in a light and a dark theme",
+        "./check.sh passes",
+        "CI is green on the commit"
+      ],
+      "priority": 3,
+      "passes": false,
+      "notes": "Built. Waiting for a green end-to-end run on the current commit."
+    },
+    {
+      "id": "US-004",
+      "title": "Folder sizes and big files",
+      "description": "As a user, I want to see which folders and files are large, so that I can find what uses my space.",
+      "acceptanceCriteria": [
+        "Folders lists every share and what is in it, largest first",
+        "Search takes any size limit, plus name, folder, disk and age",
+        "Files inside btrfs subvolumes are found; sparse files show their real use",
+        "A hard-linked file is counted once",
+        "Page looked at in a light and a dark theme",
+        "./check.sh passes",
+        "CI is green on the commit"
+      ],
+      "priority": 4,
+      "passes": false,
+      "notes": "Built. Waiting for a green end-to-end run on the current commit."
+    },
+    {
+      "id": "US-005",
+      "title": "Which containers read and write the most",
+      "description": "As a user, I want containers ranked by reads and writes, split by cache, array, docker.img and user shares, so that I can find the busy ones.",
+      "acceptanceCriteria": [
+        "Same time ranges as the Overview",
+        "200 MB written to the cache by one container shows as 190 to 320 MB on the cache for that container",
+        "Traffic through /mnt/user is marked as an estimate and can be switched off",
+        "Page looked at in a light and a dark theme",
+        "./check.sh passes",
+        "CI is green on the commit"
+      ],
+      "priority": 5,
+      "passes": false,
+      "notes": "Built. Waiting for a green end-to-end run on the current commit."
+    },
+    {
+      "id": "US-006",
+      "title": "What is wrong with the docker image",
+      "description": "As a user, I want to know which container writes to a wrong path, so that docker.img stops filling up.",
+      "acceptanceCriteria": [
+        "A container that writes to /download while /downloads is mapped is reported by name",
+        "A mapping to a folder that is really RAM is reported",
+        "A healthy container is not reported",
+        "Fixes are shown as text to copy; nothing runs them",
+        "Page looked at in a light and a dark theme",
+        "./check.sh passes",
+        "CI is green on the commit"
+      ],
+      "priority": 6,
+      "passes": false,
+      "notes": "Built. Waiting for a green end-to-end run on the current commit."
+    },
+    {
+      "id": "US-007",
+      "title": "Prove that searching reads no disks",
+      "description": "As the owner, I want proof that looking around does not wear out my drives.",
+      "acceptanceCriteria": [
+        "End-to-end run: with empty kernel caches, 140 requests and 65 seconds of measuring cause 0 sectors read on both disks",
+        "./check.sh passes",
+        "CI is green on the commit"
+      ],
+      "priority": 7,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-008",
+      "title": "Test the web page helpers",
+      "description": "As a developer, I want tests for sizes, dates and escaping, so that a change cannot quietly show wrong numbers.",
+      "acceptanceCriteria": [
+        "tests/web.test.js covers sizes, summer time, ages, names added as text, and the token being sent only with a POST",
+        "./check.sh and CI run it",
+        "./check.sh passes",
+        "CI is green on the commit"
+      ],
+      "priority": 8,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-012",
+      "title": "Stop never loses track of the daemon",
+      "description": "As the owner, I want a stop that arrives during a restart to stop the new process too, so that the array can always stop.",
+      "acceptanceCriteria": [
+        "Nothing in /var/run/usagelens is removed without holding the lock",
+        "A stop that cannot get the lock ends whatever daemon is running, also one that a restart starts meanwhile, or reports failure",
+        "Integration test: a stop during a slow restart leaves no daemon",
+        "Start gives up its lock only when the daemon is confirmed running or its process is gone; tested with a daemon that appears 4 seconds late",
+        "Without the lock, stop ends the daemon, keeps the files and reports failure",
+        "./check.sh passes",
+        "CI is green on the commit"
+      ],
+      "priority": 9,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-013",
+      "title": "Moved data is not counted as growth",
+      "description": "As a user, I want folder growth to compare complete pictures, so that moving 100 GB between disks does not show as +100 GB.",
+      "acceptanceCriteria": [
+        "Moving 64 MB or 100 GB between disks around their scans shows no growth, also when other data takes its place or a snapshot keeps it",
+        "A part of a folder that becomes too small to list does not show as a loss",
+        "40 GB of real growth shows while another disk sleeps and 2 GB of other data is written",
+        "./check.sh passes",
+        "CI is green on the commit"
+      ],
+      "priority": 10,
+      "passes": false,
+      "notes": "Known limit, labelled as an estimate on the page: data copied before the scans and swapped in by renaming between them."
+    },
+    {
+      "id": "US-014",
+      "title": "A replaced disk starts with a clean slate",
+      "description": "As a user, I want numbers of an old disk to end when I replace it.",
+      "acceptanceCriteria": [
+        "A new disk with the same kernel name does not keep the old disk's folders",
+        "Folders of the old disk are not reported as removed",
+        "Cached folders are dropped as soon as Unraid reports another disk id",
+        "A new disk of the same size does not show as hundreds of GB removed, also after a restart",
+        "Identity comes from Unraid's disk id, not the kernel name",
+        "./check.sh passes",
+        "CI is green on the commit"
+      ],
+      "priority": 11,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-015",
+      "title": "A wrong argument never writes into a file it was handed",
+      "description": "As the owner, I want no way to make the program write to a file.",
+      "acceptanceCriteria": [
+        "`usagelensd --typo` with stderr on a regular file leaves that file unchanged, checked by a test",
+        "If closing inherited files fails, it exits without a message",
+        "./check.sh passes",
+        "CI is green on the commit"
+      ],
+      "priority": 12,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-016",
+      "title": "Leftovers from the second review",
+      "description": "As a developer, I want the smaller remarks of the review handled.",
+      "acceptanceCriteria": [
+        "A file at the PID path that is not one of ours is refused, not removed",
+        "Loading the scan cache checks the packed size before reserving memory",
+        "Docker view resumes refreshing when its browser tab becomes visible again",
+        "./check.sh passes",
+        "CI is green on the commit"
+      ],
+      "priority": 13,
+      "passes": false,
+      "notes": "Refresh in a hidden browser tab was changed but cannot be tested automatically here."
+    },
+    {
+      "id": "US-009",
+      "title": "Independent release review",
+      "description": "As the owner, I want the other agent to judge the release, so that no one approves their own work.",
+      "acceptanceCriteria": [
+        "Codex answers RELEASE for the current commit, or every blocker it names is fixed with a test",
+        "Smaller remarks are fixed or added here as a story",
+        "./check.sh passes",
+        "CI is green on the commit"
+      ],
+      "priority": 14,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-010",
+      "title": "Publish the first release",
+      "description": "As a user, I want to install from one address in the Plugins page.",
+      "acceptanceCriteria": [
+        "A release tag builds and publishes the package and usagelens.plg",
+        "The published .plg is valid XML and its SHA256 matches the published package",
+        "The address in README.md downloads that .plg",
+        "./check.sh passes",
+        "CI is green on the commit"
+      ],
+      "priority": 15,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-011",
+      "title": "First run on a real Unraid server",
+      "description": "As a user, I want to know it works on real hardware, not only in tests.",
+      "acceptanceCriteria": [
+        "Installs on Unraid 7.x; `usagelensd --check` reports no problem",
+        "Tile and page work in the real webGui",
+        "All mounted disks and pools appear, encrypted ones included",
+        "docker.img and its containers appear; traffic through /mnt/user is estimated",
+        "The array stops normally while a scan runs",
+        "Uninstall leaves only the settings folder"
+      ],
+      "priority": 16,
+      "passes": false,
+      "notes": "Needs a person with an Unraid server. No agent may mark this as passed."
+    },
+    {
+      "id": "US-017",
+      "title": "Ready for Community Applications",
+      "description": "As a user, I want to install Usage Lens from the Apps tab in Unraid.",
+      "acceptanceCriteria": [
+        "ca_profile.xml, plugins/usagelens.xml, an icon and LICENSE are in the repository and follow github.com/unraid/unraid-community-apps-starter",
+        "./check.sh compares the store entry with the .plg",
+        "US-011 has passed first: Unraid reviews every plugin by hand",
+        "Validate and Scan at ca.unraid.net/submit/new report no problem",
+        "./check.sh passes",
+        "CI is green on the commit"
+      ],
+      "priority": 17,
+      "passes": false,
+      "notes": "Submitting needs the owner's account, two-factor login on GitHub, and a support link (a forum topic is usual)."
+    }
+  ]
+}

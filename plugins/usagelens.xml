@@ -1,0 +1,22 @@
+<Plugin>
+  <Name>Usage Lens</Name>
+  <!-- Must match pluginURL in usagelens.plg.in exactly; check.sh compares them. -->
+  <PluginURL>https://github.com/sledgemasterrrr/unraid_usage_plugin/releases/latest/download/usagelens.plg</PluginURL>
+  <PluginAuthor>sledgemasterrrr</PluginAuthor>
+  <Support>https://github.com/sledgemasterrrr/unraid_usage_plugin/issues</Support>
+  <Project>https://github.com/sledgemasterrrr/unraid_usage_plugin</Project>
+  <Overview>
+    See what is using your storage, which containers read and write the most, and which ones save files in the wrong place.
+    A dashboard tile shows the gigabytes added and removed today, this week, month, year or between any two dates.
+    Find big files, look inside every share, and see what fills docker.img, with steps to fix each problem.
+    It only reads: the Linux kernel stops it from changing or deleting anything. Suggested commands are shown to copy and never run.
+  </Overview>
+  <Category>Tools:System Tools:Utilities</Category>
+  <Icon>https://raw.githubusercontent.com/sledgemasterrrr/unraid_usage_plugin/main/docs/images/icon.svg</Icon>
+  <ReadMe>https://raw.githubusercontent.com/sledgemasterrrr/unraid_usage_plugin/main/README.md</ReadMe>
+  <Beta>true</Beta>
+  <License>MIT</License>
+  <Screenshot>https://raw.githubusercontent.com/sledgemasterrrr/unraid_usage_plugin/main/docs/images/overview.png</Screenshot>
+  <Screenshot>https://raw.githubusercontent.com/sledgemasterrrr/unraid_usage_plugin/main/docs/images/containers.png</Screenshot>
+  <Screenshot>https://raw.githubusercontent.com/sledgemasterrrr/unraid_usage_plugin/main/docs/images/docker.png</Screenshot>
+</Plugin>

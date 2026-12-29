@@ -1,0 +1,85 @@
+## Codebase Patterns
+- Run ./check.sh before every commit. CI runs the same file plus the tests that need root, disks and Docker.
+- Everything opened for writing is opened in main.rs before lock_down(). After it, no file can be opened for writing.
+- A new system call must be added to the allowlist in sandbox.rs, or it fails with EPERM on Linux only, not on a Mac.
+- Dangerous std functions are forbidden in clippy.toml. Do not add an `allow`; if you think you need one, ask for a review.
+- Suggested commands: quote every name with the helper in diagnose.rs. Nothing ever runs them.
+- Web pages: build elements with h() from usagelens-lib.js. innerHTML is forbidden and check.sh looks for it.
+- Sizes are decimal (1 GB = 1,000,000,000 bytes), as in Unraid.
+- Times are stored in UTC. A day starts at local midnight, so always use the offset of that date, not today's.
+- `! command` does not stop a script under `bash -e`. Write `if command; then exit 1; fi` or `! command || fail`.
+- `prog 2> >(cat ...) &` makes the shell's helper a child of prog. Find the broker by name, not with a bare `pgrep -P`.
+- A "fixed" finding needs a test that failed before. One review round was reported as fixed when some fixes were incomplete.
+
+# Ralph Progress Log
+Started: 2026-12-28
+---
+## 2026-12-28 - US-001 to US-006 (before the Ralph files existed)
+- Daemon, broker, scanner, history, traffic, diagnostics, web pages, package, CI, fuzzing and two review rounds. See git log.
+- **Learnings for future iterations:**
+  - The code that still runs as root is the dangerous part: the service script and start-up order. Both serious review rounds found bugs there.
+  - Every file we write must carry our own format name, so that a foreign file with the same name is refused and not overwritten.
+  - The page was viewed with sample data in light and dark themes, not inside a real Unraid webGui.
+---
+## 2026-12-28 - US-002 test repair, US-007, US-008
+- The end-to-end test failed on 848e28c: it took the shell's log helper for an unlocked broker. The check is now by name and wants exactly one.
+- Added check.sh, the zero-disk-read test and tests/web.test.js. No product code changed.
+- Files changed: check.sh, tests/integration.sh, tests/web.test.js, .github/workflows/ci.yml, AGENTS.md, prd.json, tasks/
+- **Learnings for future iterations:**
+  - Empty the kernel's caches before measuring reads, or a lookup on disk would go unseen.
+  - cargo locks its target folder, so check.sh lints for Linux in target/check to run both at once.
+---
+## 2026-12-28 - US-012, US-013, US-014, US-015, US-016
+- Third review round by Codex (HOLD, four blockers). All four were first reproduced with a failing test, then fixed.
+- Stop waits up to 10 s for a restart and touches nothing without the lock. Growth needs one complete pass over the disks.
+  Disks are known by Unraid's id. Handed-over files are closed before anything else, arguments included.
+- Files changed: rc.usagelens, main.rs, app.rs, history.rs, unraid.rs, model.rs, scan.rs, store.rs, usagelens.js, tests
+- **Learnings for future iterations:**
+  - "Not due" does not mean "up to date". Ask what changed since, not whether the schedule is satisfied.
+  - Kernel names (sdb) are reused and change between boots. Never use one to recognise a disk.
+  - Two people can hold a lock-free path at once: any clean-up of shared files needs the lock, also in the error path.
+  - Ubuntu's older shellcheck reports SC2317 where newer versions report SC2329.
+---
+## 2026-12-28 - US-003, US-004 (looking at the pages)
+- Every page and the tile were viewed with sample data in the theme that had not been checked yet.
+- Found and fixed: white calendar icons on the light tile, unreadable hint text in the dark search form.
+- Files changed: usagelens.css
+- **Learnings for future iterations:**
+  - Unraid's own styles leak into inputs. Set color-scheme and ::placeholder for both themes, not only for dark.
+---
+## 2026-12-28 - US-012, US-013, US-014, US-016 (fourth review round), README
+- Codex said HOLD again: the fixes for growth and replaced disks were too narrow, and a daemon that appears late could escape a stop.
+- Growth no longer asks "is this scan current?". It measures how much each disk changed since its scan and shows only what is clearly larger.
+- Folder history now knows which disks it came from. Start confirms or ends the daemon before it gives up the lock.
+- README with header, badges and pictures. MIT license, as the owner decided.
+- Files changed: app.rs, history.rs, unraid.rs, scan.rs, rc.usagelens, usagelens.js, tests, README.md, LICENSE
+- **Learnings for future iterations:**
+  - Test the number the user sees, not an internal step. The first growth test counted records and missed wrong values.
+  - A test with a misspelled setting (SCHEDULE instead of SCAN) silently tested the default.
+  - `wait` without a process number always succeeds. Use `wait $pid` when the result matters.
+  - A file made with fallocate has no data on disk, so reading it does not move the disk counters.
+  - Not followed from the review: special handling of space totals for a disk without id. Unraid drops the id only while
+    parity stands in for the disk, and exchanging a disk needs an array stop, which also stops the daemon.
+---
+## 2026-12-28 - US-017 (prepared, not submitted)
+- Added ca_profile.xml, plugins/usagelens.xml and an icon for Community Applications, and a check that they match the .plg.
+- **Learnings for future iterations:**
+  - Rules and tags: https://ca.unraid.net/submit/help and github.com/unraid/unraid-community-apps-starter.
+  - PluginURL must equal pluginURL in the .plg exactly. Pictures must be on GitHub's raw host. A licence file is required.
+---
+## 2026-12-28 - US-013 (fifth review round)
+- Third and final design for folder growth. The error is now limited by the bytes the kernel counted as written since the
+  first scan, not guessed from free space. The mover needs no special rule any more.
+- Commit 22062dc was the first with a green end-to-end run, zero-sector test and stop races included.
+- Files changed: app.rs, telemetry.rs, scan.rs, history.rs, usagelens.js, rc.usagelens, integration.sh, README.md
+- **Learnings for future iterations:**
+  - When a fix fails review twice, look for a quantity that proves the claim, instead of adding another special case.
+  - Free space is a net number. It cannot prove that nothing moved. Bytes written can.
+---
+## 2026-12-28 - US-009, US-013 (sixth review round)
+- Codex: HOLD for one item, everything else passes. Both reproductions need a folder swap between the scans of two disks,
+  with the data written beforehand. The lead overruled it: rare, harmless, gone with the next day's scans. The list is
+  now labelled as an estimate, and README and ARCHITECTURE.md describe the limit.
+- **Learnings for future iterations:**
+  - A list built from scans at different moments cannot be exact. Label it instead of promising it.
+---

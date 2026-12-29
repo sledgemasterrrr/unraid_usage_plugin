@@ -1,0 +1,90 @@
+/* Everything is scoped to .ul so nothing leaks into the rest of the webGui. */
+.ul {
+  --ul-text: var(--text-color, #1c1b1b);
+  --ul-muted: #666;
+  --ul-line: rgba(128, 128, 128, .28);
+  --ul-wash: rgba(128, 128, 128, .10);
+  --ul-a: #257de0; /* added, writes */
+  --ul-b: #f47230; /* removed, reads */
+  --ul-surface: var(--background-color, #fff);
+  --ul-good: #0aac23; --ul-warn: #fbb315; --ul-crit: #dc3c3d;
+  color: var(--ul-text); font-size: 14px; line-height: 1.5; text-align: left;
+}
+.ul.ul-dark { --ul-text: var(--text-color, #f2f2f2); --ul-muted: #a3a3a3; --ul-a: #338ced; --ul-b: #e76624; --ul-surface: var(--background-color, #1c1b1b); }
+.ul *, .ul *::before { box-sizing: border-box; }
+.ul h2, .ul h3 { margin: 0; padding: 0; border: 0; background: none; color: inherit; font-weight: 600; letter-spacing: 0; text-transform: none; }
+.ul h2 { font-size: 16px; } .ul h3 { font-size: 14px; }
+.ul p { margin: 0; padding: 0; text-align: left; }
+.ul-muted { color: var(--ul-muted); }
+.ul-small { font-size: 12px; }
+.ul .ul-num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+/* controls */
+.ul button, .ul-btn { all: unset; box-sizing: border-box; cursor: pointer; font: inherit; font-size: 13px; padding: 5px 12px; border: 1px solid var(--ul-line); border-radius: 6px; color: var(--ul-text); }
+.ul button:hover { background: var(--ul-wash); }
+.ul button:focus-visible, .ul [tabindex]:focus-visible, .ul input:focus-visible, .ul select:focus-visible { outline: 2px solid var(--ul-a); outline-offset: 1px; }
+.ul button[aria-pressed=true], .ul button[aria-selected=true] { background: var(--ul-a); border-color: var(--ul-a); color: #fff; }
+.ul button:disabled { opacity: .5; cursor: default; }
+.ul input, .ul select { all: revert; box-sizing: border-box; font: inherit; font-size: 13px; height: 31px; margin: 0; padding: 4px 8px; min-width: 0; max-width: 100%; width: auto; border: 1px solid var(--ul-line); border-radius: 6px; background: var(--ul-surface); color: var(--ul-text); color-scheme: light; }
+.ul.ul-dark input, .ul.ul-dark select { color-scheme: dark; }
+.ul input::placeholder { color: var(--ul-muted); opacity: 1; }
+.ul label { display: inline-flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--ul-muted); }
+.ul-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.ul-row.ul-end { align-items: flex-end; }
+.ul-row.ul-gap { gap: 8px 16px; }
+.ul-spread { justify-content: space-between; }
+.ul-tabs { border-bottom: 1px solid var(--ul-line); gap: 0; margin: 14px 0 18px; }
+.ul-tabs button { border: 0; border-radius: 0; padding: 8px 16px; font-size: 14px; border-bottom: 2px solid transparent; color: var(--ul-muted); }
+.ul-tabs button[aria-selected=true] { background: none; color: var(--ul-text); border-color: var(--ul-a); font-weight: 600; }
+.ul-link { all: unset; }
+.ul button.ul-link { border: 0; padding: 0; font-size: inherit; text-decoration: underline; text-decoration-color: var(--ul-line); text-underline-offset: 3px; }
+.ul button.ul-link:hover { background: none; text-decoration-color: currentColor; }
+
+/* layout */
+.ul-stack > * + * { margin-top: 24px; }
+.ul-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 20px; }
+.ul-tile b { display: block; font-size: 26px; line-height: 1.25; font-weight: 600; }
+.ul-two { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr)); gap: 28px; }
+.ul-meter { height: 8px; border-radius: 4px; background: var(--ul-wash); overflow: hidden; display: flex; gap: 2px; }
+.ul-meter i { display: block; height: 100%; background: var(--ul-a); }
+.ul p.ul-note { padding: 10px 14px; border-radius: 6px; background: var(--ul-wash); }
+
+/* tables */
+.ul-scroll { overflow-x: auto; }
+.ul table { all: revert; width: 100%; border-collapse: collapse; font-size: 13px; color: inherit; background: none; }
+.ul tr, .ul td, .ul th { background: none; border: 0; height: auto; }
+.ul th { text-align: left; font-weight: 500; font-size: 12px; color: var(--ul-muted); padding: 6px 10px; border-bottom: 1px solid var(--ul-line); white-space: nowrap; text-transform: none; }
+.ul td { white-space: normal; padding: 7px 10px; border-bottom: 1px solid var(--ul-line); vertical-align: middle; line-height: 1.45; }
+.ul th.ul-r, .ul td.ul-r { text-align: right; }
+.ul tbody tr:hover { background: var(--ul-wash); }
+.ul td.ul-path { white-space: normal; overflow-wrap: anywhere; min-width: 220px; }
+.ul-bar { height: 6px; border-radius: 0 3px 3px 0; background: var(--ul-a); min-width: 2px; }
+
+/* charts */
+.ul-chart { position: relative; }
+.ul-chart svg { display: block; width: 100%; }
+.ul-chart text { fill: var(--ul-muted); font-size: 11px; font-family: inherit; }
+.ul-grid { stroke: var(--ul-line); stroke-width: 1; }
+.ul-tip { position: absolute; top: 0; pointer-events: none; padding: 7px 10px; border-radius: 6px; border: 1px solid var(--ul-line); background: var(--ul-surface); font-size: 12px; white-space: nowrap; z-index: 5; }
+.ul-tip b { font-variant-numeric: tabular-nums; }
+.ul-key { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
+.ul-loading { opacity: .55; }
+
+/* findings */
+.ul-find { padding: 16px 0; border-top: 1px solid var(--ul-line); }
+.ul-find > * + * { margin-top: 10px; }
+.ul-tag { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; padding: 1px 8px; border-radius: 10px; border: 1px solid var(--ul-line); white-space: nowrap; }
+.ul-tag::before { content: attr(data-icon); font-weight: 700; }
+.ul-tag.ul-critical, .ul-tag.ul-deletes { border-color: var(--ul-crit); } .ul-tag.ul-critical::before, .ul-tag.ul-deletes::before { color: var(--ul-crit); }
+.ul-tag.ul-warning, .ul-tag.ul-changes { border-color: var(--ul-warn); } .ul-tag.ul-warning::before, .ul-tag.ul-changes::before { color: var(--ul-warn); }
+.ul-tag.ul-readonly::before { color: var(--ul-good); }
+.ul ol, .ul ul { margin: 0; padding-left: 20px; } .ul li { margin: 3px 0; }
+.ul-cmd { display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; border-radius: 6px; background: var(--ul-wash); }
+.ul-cmd code { all: unset; flex: 1; font: 12px/1.5 ui-monospace, Menlo, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; user-select: all; }
+.ul details summary { cursor: pointer; color: var(--ul-muted); font-size: 12px; }
+
+/* dashboard tile */
+.ul-dash { padding: 2px 0 6px; }
+.ul-dash table { font-size: 13px; }
+.ul-dash td, .ul-dash th { padding: 4px 8px; }
+@media (max-width: 600px) { .ul-tabs button { padding: 8px 10px; } .ul-tile b { font-size: 22px; } }

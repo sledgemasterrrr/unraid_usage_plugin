@@ -12,13 +12,15 @@ use std::path::Path;
 use std::time::Duration;
 
 const SOCKET: &str = "/var/run/docker.sock";
-const MAX_REPLY: u64 = 64 << 20;
+const MAX_REPLY: u64 = 16 << 20;
 /// `system/df` can take minutes on a large docker.img.
 const TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Body of the broker process. Returns when the daemon goes away.
 pub fn serve(mut daemon: UnixStream) {
-    if let Err(e) = sandbox::lock_down(Role::Broker { docker_gid: docker_gid() }) {
+    if let Err(e) = sandbox::lock_down(Role::Broker {
+        docker_gid: docker_gid(),
+    }) {
         eprintln!("broker refused to start: {e}");
         return;
     }
@@ -33,7 +35,9 @@ pub fn serve(mut daemon: UnixStream) {
             Err(e) => (1, e.into_bytes()),
         };
         let len = (body.len() as u32).to_le_bytes();
-        let sent = daemon.write_all(&[status]).and_then(|()| daemon.write_all(&len));
+        let sent = daemon
+            .write_all(&[status])
+            .and_then(|()| daemon.write_all(&len));
         if sent.and_then(|()| daemon.write_all(&body)).is_err() {
             return;
         }

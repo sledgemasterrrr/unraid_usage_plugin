@@ -52,15 +52,43 @@ struct Bucket {
     containers: Vec<(NameId, IoByTarget)>,
 }
 
+impl Bucket {
+    /// Add everything measured in `o` to this bucket.
+    fn absorb(&mut self, o: Self) {
+        self.covered = self.covered.saturating_add(o.covered);
+        if o.used > 0 {
+            self.used = o.used;
+        }
+        self.total.merge(o.total);
+        for (id, change) in o.disks {
+            upsert(&mut self.disks, id).merge(change);
+        }
+        for (id, io) in o.disk_io {
+            *upsert(&mut self.disk_io, id) += io;
+        }
+        for (id, io) in o.containers {
+            merge_io(upsert(&mut self.containers, id), &io);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 struct Baseline {
     size: u64,
     free: u64,
+    /// [`Disk::identity`]
+    identity: u32,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct FolderDay {
     start: Time,
+    /// A folder that is not listed was smaller than this. It was not necessarily empty.
+    floor: u64,
+    /// Identifies the disks scanned and what was left out. Days that differ cannot be compared.
+    rules: u32,
+    /// Changes below this may be an effect of how the disks were scanned.
+    smallest: u64,
     bytes: Vec<(NameId, u64)>,
 }
 
@@ -90,12 +118,30 @@ fn merge_io(into: &mut IoByTarget, o: &IoByTarget) {
     into.shares_est += o.shares_est;
 }
 
-/// Start of the bucket holding `now`. Days follow the server's local midnight.
-fn bucket_start(ring: usize, now: Time, offset: i64) -> Time {
+/// The server's UTC offset at a moment. It changes with daylight saving.
+pub type OffsetAt<'a> = &'a dyn Fn(Time) -> i64;
+
+/// The first moment of local day number `day`.
+fn midnight(day: i64, offset_at: OffsetAt) -> Time {
+    // A clock change on this day makes the offsets on both sides differ, and midnight itself
+    // may then happen twice or not at all.
+    let before = day * DAY - offset_at(day * DAY - DAY);
+    let after = day * DAY - offset_at(day * DAY + DAY);
+    let is_midnight = |t: Time| t + offset_at(t) == day * DAY;
+    match (is_midnight(before), is_midnight(after)) {
+        (true, true) => before.min(after),
+        (false, true) => after,
+        _ => before,
+    }
+}
+
+/// Start of the bucket holding `at`. Hours and days follow the server's local clock.
+fn bucket_start(ring: usize, at: Time, offset_at: OffsetAt) -> Time {
+    let offset = offset_at(at);
     match ring {
-        0 => now - now.rem_euclid(FINE),
-        1 => now - now.rem_euclid(HOUR),
-        _ => now - (now + offset).rem_euclid(DAY),
+        0 => at - at.rem_euclid(FINE),
+        1 => at - (at + offset).rem_euclid(HOUR),
+        _ => midnight((at + offset).div_euclid(DAY), offset_at),
     }
 }
 
@@ -111,10 +157,11 @@ impl History {
     /// Give up the oldest tenth of the detail when a snapshot no longer fits its slot.
     pub fn shed(&mut self) {
         for ring in &mut self.rings {
-            let drop = ring.len().div_ceil(10);
+            // Never the last few: a day is worth more than its size.
+            let drop = ring.len() / 10;
             ring.drain(..drop);
         }
-        let drop = self.folders.len().div_ceil(10);
+        let drop = self.folders.len() / 10;
         self.folders.drain(..drop);
         self.forget_unused_names();
     }
@@ -131,48 +178,95 @@ impl History {
         self.names.get(id as usize).map_or("?", String::as_str)
     }
 
-    /// Each ring's bucket for `now`, creating it and dropping the oldest when needed.
-    fn each_bucket(&mut self, now: Time, offset: i64, mut edit: impl FnMut(&mut Bucket)) {
-        if self.since == 0 {
-            self.since = now;
+    /// Pretend the folder sizes were recorded this much earlier.
+    #[cfg(test)]
+    pub fn age_folders(&mut self, seconds: i64) {
+        for day in &mut self.folders {
+            day.start -= seconds;
+        }
+    }
+
+    /// Start of the newest point, or 0.
+    pub fn newest(&self) -> Time {
+        self.rings[0].back().map_or(0, |b| b.start)
+    }
+
+    /// Each ring's bucket for `at`, creating it and dropping the oldest when needed.
+    fn each_bucket(&mut self, at: Time, offset_at: OffsetAt, mut edit: impl FnMut(&mut Bucket)) {
+        if self.since == 0 || self.since > at {
+            self.since = at;
         }
         for (i, ring) in self.rings.iter_mut().enumerate() {
-            let start = bucket_start(i, now, offset);
-            // If the clock stepped back, keep adding to the newest bucket: order matters more.
+            let start = bucket_start(i, at, offset_at);
+            // The clock was set back: what was filed under a time still to come happened
+            // before now, so it belongs here.
+            let mut ahead = Bucket::default();
+            while ring.back().is_some_and(|b| b.start > start) {
+                if let Some(bucket) = ring.pop_back() {
+                    let latest = ahead.used;
+                    ahead.absorb(bucket);
+                    if latest > 0 {
+                        ahead.used = latest;
+                    }
+                }
+            }
             if ring.back().is_none_or(|b| b.start < start) {
                 let used = ring.back().map_or(0, |b| b.used);
-                ring.push_back(Bucket { start, used, ..Bucket::default() });
+                ring.push_back(Bucket {
+                    start,
+                    used,
+                    ..Bucket::default()
+                });
                 while ring.len() > KEEP[i] {
                     ring.pop_front();
                 }
             }
             if let Some(bucket) = ring.back_mut() {
+                bucket.absorb(ahead);
                 edit(bucket);
             }
         }
     }
 
-    /// Compare free space with the last sample. Only disks present both times, with the same
-    /// size, count: a new or replaced disk is not "data added".
-    pub fn record_space(&mut self, now: Time, offset: i64, disks: &[Disk]) {
+    /// Compare free space with the last sample. Only the same disk with the same size counts: a new, replaced or enlarged disk is not "data added".
+    pub fn record_space(&mut self, at: Time, offset_at: OffsetAt, disks: &[Disk]) {
         let used = disks.iter().map(|d| d.size.saturating_sub(d.free)).sum();
+        // A disk that went away may come back with other contents.
+        self.baseline
+            .retain(|name, _| disks.iter().any(|d| d.name == *name));
         let mut deltas = Vec::new();
         for disk in disks {
             let last = self.baseline.get(&disk.name).copied();
-            // ZFS reports a slightly different size every time.
-            let same = last.is_some_and(|b| b.size.abs_diff(disk.size) <= disk.size / 20);
+            // ZFS may report a slightly different size every time. Adding a disk changes it more.
+            let slack = if disk.fs_type == "zfs" {
+                disk.size / 200
+            } else {
+                0
+            };
+            let same = last
+                .is_some_and(|b| b.size.abs_diff(disk.size) <= slack && disk.is_still(b.identity));
             if let (Some(base), true) = (last, same) {
                 if base.free.abs_diff(disk.free) < NOISE {
                     continue;
                 }
-                deltas.push((self.name_id(&disk.name), base.free as i64 - disk.free as i64));
+                deltas.push((
+                    self.name_id(&disk.name),
+                    base.free as i64 - disk.free as i64,
+                ));
             }
-            let base = Baseline { size: disk.size, free: disk.free };
+            let base = Baseline {
+                size: disk.size,
+                free: disk.free,
+                identity: match (disk.identity, last) {
+                    (0, Some(last)) => last.identity,
+                    (known, _) => known,
+                },
+            };
             self.baseline.insert(disk.name.clone(), base);
         }
         // The total nets disks against each other, so moving a file is not add + remove.
         let net = deltas.iter().map(|(_, d)| d).sum();
-        self.each_bucket(now, offset, |bucket| {
+        self.each_bucket(at, offset_at, |bucket| {
             bucket.used = used;
             bucket.total.apply(net);
             for &(id, delta) in &deltas {
@@ -182,7 +276,7 @@ impl History {
     }
 
     /// Containers are keyed by name, because Unraid recreates them (new id) on every update.
-    pub fn record_io(&mut self, now: Time, offset: i64, sample: &IoSample) {
+    pub fn record_io(&mut self, at: Time, offset_at: OffsetAt, sample: &IoSample) {
         let containers: Vec<_> = sample
             .containers
             .iter()
@@ -195,7 +289,7 @@ impl History {
             .filter(|d| !d.io.is_zero())
             .map(|d| (self.name_id(&d.name), d.io))
             .collect();
-        self.each_bucket(now, offset, |bucket| {
+        self.each_bucket(at, offset_at, |bucket| {
             bucket.covered = bucket.covered.saturating_add(sample.span_secs as u32);
             for (id, io) in &containers {
                 merge_io(upsert(&mut bucket.containers, *id), io);
@@ -206,16 +300,41 @@ impl History {
         });
     }
 
-    /// Store folder sizes for today, replacing an earlier scan of the same day.
-    pub fn record_folders(&mut self, now: Time, offset: i64, mut folders: Vec<(String, u64)>) {
+    /// Store folder sizes for today, replacing an earlier scan of the same day unless that one
+    /// was clearly more certain. The caller leaves out folders smaller than `floor`.
+    pub fn record_folders(
+        &mut self,
+        at: Time,
+        offset_at: OffsetAt,
+        mut folders: Vec<(String, u64)>,
+        mut floor: u64,
+        rules: u32,
+        smallest: u64,
+    ) {
+        let start = bucket_start(2, at, offset_at);
+        let better = |d: &FolderDay| d.start == start && d.rules == rules && d.smallest < smallest;
+        if smallest > floor && self.folders.back().is_some_and(better) {
+            return;
+        }
         folders.sort_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
+        if let Some((_, largest_left_out)) = folders.get(MAX_FOLDERS_PER_DAY) {
+            floor = floor.max(largest_left_out + 1);
+        }
         folders.truncate(MAX_FOLDERS_PER_DAY);
-        let start = bucket_start(2, now, offset);
-        let bytes = folders.iter().map(|(name, b)| (self.name_id(name), *b)).collect();
-        if self.folders.back().is_some_and(|d| d.start >= start) {
+        let bytes = folders
+            .iter()
+            .map(|(name, b)| (self.name_id(name), *b))
+            .collect();
+        while self.folders.back().is_some_and(|d| d.start >= start) {
             self.folders.pop_back();
         }
-        self.folders.push_back(FolderDay { start, bytes });
+        self.folders.push_back(FolderDay {
+            start,
+            floor,
+            rules,
+            smallest,
+            bytes,
+        });
         while self.folders.len() > KEEP[2] {
             self.folders.pop_front();
         }
@@ -274,11 +393,41 @@ fn civil(days: i64) -> (i64, i64, i64) {
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    (yoe + era * 400 + i64::from(month <= 2), month, doy - (153 * mp + 2) / 5 + 1)
+    (
+        yoe + era * 400 + i64::from(month <= 2),
+        month,
+        doy - (153 * mp + 2) / 5 + 1,
+    )
+}
+
+/// Day number of a `YYYY-MM-DD` date, the inverse of [`civil`].
+fn day_number(date: &str) -> Option<i64> {
+    let mut parts = date.splitn(3, '-').map(|p| p.parse::<i64>().ok());
+    let (y, m, d) = (parts.next()??, parts.next()??, parts.next()??);
+    if !(1970..=9999).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    // Rejects dates like 30 February.
+    (civil(days).2 == d).then_some(days)
+}
+
+/// Whole local days from `first` to `last`, both `YYYY-MM-DD` and both included.
+pub fn day_range(first: &str, last: &str, offset_at: OffsetAt) -> Option<Range> {
+    let (first, last) = (day_number(first)?, day_number(last)?);
+    let start = |day: i64| midnight(day, offset_at);
+    (first <= last).then(|| Range {
+        from: start(first),
+        to: start(last + 1),
+    })
 }
 
 /// Named calendar range containing `now`, on the server's local calendar.
-pub fn named_range(name: &str, now: Time, offset_at: &dyn Fn(Time) -> i64) -> Option<Range> {
+pub fn named_range(name: &str, now: Time, offset_at: OffsetAt) -> Option<Range> {
     let today = (now + offset_at(now)).div_euclid(DAY);
     let (_, month, day) = civil(today);
     let first_day = match name {
@@ -297,9 +446,10 @@ pub fn named_range(name: &str, now: Time, offset_at: &dyn Fn(Time) -> i64) -> Op
         }
         _ => return None,
     };
-    let guess = first_day * DAY - offset_at(now);
-    // The offset at local midnight may differ from now's (daylight saving).
-    Some(Range { from: first_day * DAY - offset_at(guess), to: now + 1 })
+    Some(Range {
+        from: midnight(first_day, offset_at),
+        to: now + 1,
+    })
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -321,6 +471,21 @@ pub struct Named<T> {
 }
 
 #[derive(Debug, Serialize)]
+pub struct Growth {
+    /// The two scan days compared.
+    pub from: Time,
+    pub to: Time,
+    /// (folder, size now or `None` if it became too small to list, change). When one of the
+    /// two sizes is not known exactly, the change is the smallest it can have been, and the last
+    /// value is true.
+    pub rows: Vec<(String, Option<u64>, i64, bool)>,
+    /// Folders below this size are not listed.
+    pub floor: u64,
+    /// Smaller changes are left out, because files came and went during the scans.
+    pub smallest: u64,
+}
+
+#[derive(Debug, Serialize)]
 pub struct Report {
     pub range: Range,
     /// Seconds per point.
@@ -338,30 +503,38 @@ pub struct Report {
 /// are left out because they may already be included in the pool's.
 fn weight(io: &IoByTarget) -> u64 {
     let direct = [io.pool, io.array, io.other, io.shares_est];
-    direct.iter().map(|x| x.read + x.write).sum::<u64>().max(io.docker.read + io.docker.write)
+    direct
+        .iter()
+        .map(|x| x.read + x.write)
+        .sum::<u64>()
+        .max(io.docker.read + io.docker.write)
 }
 
 impl History {
-    /// The finest ring that still reaches back to `from`.
+    /// The finest ring that holds everything recorded since `range.from`.
     fn ring_for(&self, range: Range) -> usize {
         let long = range.to - range.from;
-        for (i, limit) in [(0, 2 * DAY), (1, 40 * DAY)] {
-            let reaches = self.rings[i].front().is_some_and(|b| b.start <= range.from)
-                || self.rings[i].len() < KEEP[i];
-            if long <= limit && reaches {
+        let begins = |i: usize| self.rings[i].front().map_or(Time::MAX, |b| b.start);
+        for (i, limit) in [(0, 2 * DAY), (1, 40 * DAY), (2, Time::MAX)] {
+            if long <= limit && begins(i) <= range.from.max(self.since) {
                 return i;
             }
         }
-        2
+        // None does, so take the one whose first point inside the range is the earliest.
+        let first = |&i: &usize| self.within(i, range).next().map_or(Time::MAX, |b| b.start);
+        (0..3).min_by_key(first).unwrap_or(2)
     }
 
     fn within(&self, ring: usize, range: Range) -> impl Iterator<Item = &Bucket> {
-        self.rings[ring].iter().filter(move |b| b.start >= range.from && b.start < range.to)
+        self.rings[ring]
+            .iter()
+            .filter(move |b| b.start >= range.from && b.start < range.to)
     }
 
     pub fn change(&self, range: Range) -> Change {
         let mut sum = Change::default();
-        self.within(self.ring_for(range), range).for_each(|b| sum.merge(b.total));
+        self.within(self.ring_for(range), range)
+            .for_each(|b| sum.merge(b.total));
         sum
     }
 
@@ -372,9 +545,15 @@ impl History {
         let mut points: Vec<Point> = Vec::new();
         for b in self.within(ring, range) {
             total.merge(b.total);
-            b.disks.iter().for_each(|(id, c)| upsert::<Change>(&mut disks, *id).merge(*c));
-            b.disk_io.iter().for_each(|(id, io)| *upsert::<Io>(&mut disk_io, *id) += *io);
-            b.containers.iter().for_each(|(id, io)| merge_io(upsert(&mut containers, *id), io));
+            b.disks
+                .iter()
+                .for_each(|(id, c)| upsert::<Change>(&mut disks, *id).merge(*c));
+            b.disk_io
+                .iter()
+                .for_each(|(id, io)| *upsert::<Io>(&mut disk_io, *id) += *io);
+            b.containers
+                .iter()
+                .for_each(|(id, io)| merge_io(upsert(&mut containers, *id), io));
         }
         let unit = [FINE, HOUR, DAY][ring];
         let count = self.within(ring, range).count();
@@ -383,9 +562,16 @@ impl History {
         for b in self.within(ring, range) {
             // Group by position on the time axis, so a gap stays visible as missing points.
             let slot = (b.start - range.from).div_euclid(step);
-            let t = if group == 1 { b.start } else { range.from + slot * step };
+            let t = if group == 1 {
+                b.start
+            } else {
+                range.from + slot * step
+            };
             if points.last().is_none_or(|p| p.t != t) {
-                points.push(Point { t, ..Point::default() });
+                points.push(Point {
+                    t,
+                    ..Point::default()
+                });
             }
             if let Some(p) = points.last_mut() {
                 p.used = b.used;
@@ -401,7 +587,10 @@ impl History {
         Report {
             range,
             step,
-            data_from: self.within(ring, range).next().map_or(range.to, |b| b.start.max(self.since)),
+            data_from: self
+                .within(ring, range)
+                .next()
+                .map_or(range.to, |b| b.start.max(self.since)),
             total,
             disks: self.named(disks),
             disk_io: self.named(disk_io),
@@ -412,13 +601,18 @@ impl History {
 
     fn named<T>(&self, list: Vec<(NameId, T)>) -> Vec<Named<T>> {
         list.into_iter()
-            .map(|(id, value)| Named { name: self.name(id).to_owned(), value })
+            .map(|(id, value)| Named {
+                name: self.name(id).to_owned(),
+                value,
+            })
             .collect()
     }
 
     /// One container's traffic over time: (bucket start, traffic).
     pub fn container_points(&self, name: &str, range: Range) -> Vec<(Time, IoByTarget)> {
-        let Some(id) = self.names.iter().position(|n| n == name) else { return Vec::new() };
+        let Some(id) = self.names.iter().position(|n| n == name) else {
+            return Vec::new();
+        };
         self.within(self.ring_for(range), range)
             .map(|b| {
                 let io = b.containers.iter().find(|(n, _)| *n as usize == id);
@@ -427,9 +621,8 @@ impl History {
             .collect()
     }
 
-    /// Folder growth between the first and last scan day in range:
-    /// (days compared, [(folder, size now, change)]), largest change first.
-    pub fn folder_growth(&self, range: Range) -> Option<(Time, Time, Vec<(String, u64, i64)>)> {
+    /// Folder growth between the first and last scan day in range, largest change first.
+    pub fn folder_growth(&self, range: Range) -> Option<Growth> {
         // Start from the last scan before the range, so "today" compares with yesterday.
         let first = self
             .folders
@@ -437,23 +630,36 @@ impl History {
             .rfind(|d| d.start < range.from)
             .or_else(|| self.folders.iter().find(|d| d.start < range.to))?;
         let last = self.folders.iter().rfind(|d| d.start < range.to)?;
-        if first.start >= last.start {
+        if first.start >= last.start || first.rules != last.rules {
             return None;
         }
+        let smallest = NOISE.max(first.smallest.saturating_add(last.smallest));
         let old: BTreeMap<_, _> = first.bytes.iter().copied().collect();
         let new: BTreeMap<_, _> = last.bytes.iter().copied().collect();
-        let mut out: Vec<_> = old
+        let mut rows: Vec<_> = old
             .keys()
             .chain(new.keys().filter(|id| !old.contains_key(id)))
-            .map(|id| {
-                let now = new.get(id).copied().unwrap_or(0);
-                let before = old.get(id).copied().unwrap_or(0);
-                (self.name(*id).to_owned(), now, now as i64 - before as i64)
+            .filter_map(|id| {
+                let now = new.get(id).copied();
+                // Not listed means "smaller than the floor", so count only what is certain.
+                let delta = match (old.get(id), now) {
+                    (Some(&before), Some(now)) => now as i64 - before as i64,
+                    (Some(&before), None) => -(before.saturating_sub(last.floor) as i64),
+                    (None, now) => now?.saturating_sub(first.floor) as i64,
+                };
+                let at_least = now.is_none() || !old.contains_key(id);
+                Some((self.name(*id).to_owned(), now, delta, at_least))
             })
-            .filter(|(_, _, delta)| delta.unsigned_abs() >= NOISE)
+            .filter(|row| row.2.unsigned_abs() >= smallest)
             .collect();
-        out.sort_by_key(|(_, _, delta)| std::cmp::Reverse(delta.unsigned_abs()));
-        Some((first.start, last.start, out))
+        rows.sort_by_key(|row| std::cmp::Reverse(row.2.unsigned_abs()));
+        Some(Growth {
+            from: first.start,
+            to: last.start,
+            rows,
+            floor: last.floor,
+            smallest,
+        })
     }
 }
 
@@ -464,6 +670,8 @@ mod tests {
 
     const GB: u64 = 1 << 30;
     const T0: Time = 1_800_000_000; // 2027-01-15 08:00:00 UTC, a Friday
+
+    const UTC: OffsetAt = &|_| 0;
 
     fn disk(name: &str, used: u64) -> Disk {
         Disk {
@@ -476,48 +684,96 @@ mod tests {
             rotational: true,
             asleep: false,
             devices: vec![],
+            identity: 0,
         }
     }
 
     fn all() -> Range {
-        Range { from: T0 - DAY, to: T0 + DAY }
+        Range {
+            from: T0 - DAY,
+            to: T0 + DAY,
+        }
     }
 
     #[test]
     fn counts_added_and_removed_separately() {
         let mut h = History::default();
         for (i, used) in [100, 130, 110].into_iter().enumerate() {
-            h.record_space(T0 + i as i64 * FINE, 0, &[disk("disk1", used * GB)]);
+            h.record_space(T0 + i as i64 * FINE, UTC, &[disk("disk1", used * GB)]);
         }
-        assert_eq!(h.change(all()), Change { added: 30 * GB, removed: 20 * GB });
+        assert_eq!(
+            h.change(all()),
+            Change {
+                added: 30 * GB,
+                removed: 20 * GB
+            }
+        );
         assert_eq!(h.report(all(), 100).points.last().unwrap().used, 110 * GB);
     }
 
     #[test]
     fn moving_between_disks_is_not_growth() {
         let mut h = History::default();
-        h.record_space(T0, 0, &[disk("cache", 50 * GB), disk("disk1", 100 * GB)]);
-        h.record_space(T0 + FINE, 0, &[disk("cache", 10 * GB), disk("disk1", 140 * GB)]);
+        h.record_space(T0, UTC, &[disk("cache", 50 * GB), disk("disk1", 100 * GB)]);
+        h.record_space(
+            T0 + FINE,
+            UTC,
+            &[disk("cache", 10 * GB), disk("disk1", 140 * GB)],
+        );
         assert_eq!(h.change(all()), Change::default());
         let disks = h.report(all(), 100).disks;
-        assert_eq!(disks.iter().find(|d| d.name == "disk1").unwrap().value.added, 40 * GB);
+        assert_eq!(
+            disks
+                .iter()
+                .find(|d| d.name == "disk1")
+                .unwrap()
+                .value
+                .added,
+            40 * GB
+        );
     }
 
     #[test]
     fn a_new_or_replaced_disk_is_not_growth() {
         let mut h = History::default();
-        h.record_space(T0, 0, &[disk("disk1", 100 * GB)]);
+        h.record_space(T0, UTC, &[disk("disk1", 100 * GB)]);
         let mut bigger = disk("disk1", 300 * GB);
         bigger.size *= 2;
-        h.record_space(T0 + FINE, 0, &[bigger, disk("disk2", 500 * GB)]);
+        h.record_space(T0 + FINE, UTC, &[bigger, disk("disk2", 500 * GB)]);
         assert_eq!(h.change(all()), Change::default());
+    }
+
+    #[test]
+    fn a_replacement_of_the_same_size_is_not_a_removal() {
+        let with_identity = |identity, used| Disk {
+            identity,
+            ..disk("disk1", used)
+        };
+        let mut h = History::default();
+        h.record_space(T0, UTC, &[with_identity(1, 800 * GB)]);
+        // The change is noticed after a restart too.
+        let mut h = History::decode(&h.encode()).unwrap();
+        h.record_space(T0 + FINE, UTC, &[with_identity(2, GB)]);
+        assert_eq!(h.change(all()), Change::default());
+        // From here on the new disk counts.
+        h.record_space(T0 + 2 * FINE, UTC, &[with_identity(2, 3 * GB)]);
+        assert_eq!(h.change(all()).added, 2 * GB);
+        // A disk that failed has no id for a while, but its contents live on.
+        h.record_space(T0 + 3 * FINE, UTC, &[with_identity(0, 4 * GB)]);
+        assert_eq!(h.change(all()).added, 3 * GB);
+        h.record_space(T0 + 4 * FINE, UTC, &[with_identity(3, GB)]);
+        assert_eq!(h.change(all()).removed, 0);
     }
 
     #[test]
     fn small_changes_accumulate_instead_of_vanishing() {
         let mut h = History::default();
         for i in 0..11 {
-            h.record_space(T0 + i * FINE, 0, &[disk("disk1", 100 * GB + i as u64 * (1 << 20))]);
+            h.record_space(
+                T0 + i * FINE,
+                UTC,
+                &[disk("disk1", 100 * GB + i as u64 * (1 << 20))],
+            );
         }
         assert_eq!(h.change(all()).added, 8 << 20);
     }
@@ -531,22 +787,38 @@ mod tests {
         assert_eq!(at("month"), T0 - 8 * HOUR - 14 * DAY);
         assert_eq!(at("year"), T0 - 8 * HOUR - 14 * DAY);
         // At UTC-10 it is still the evening of the 14th.
-        assert_eq!(named_range("today", T0, &|_| -10 * HOUR).unwrap().from, T0 - 22 * HOUR);
+        assert_eq!(
+            named_range("today", T0, &|_| -10 * HOUR).unwrap().from,
+            T0 - 22 * HOUR
+        );
         assert!(named_range("decade", T0, &utc).is_none());
         // 2024-12-31 (leap year): the year starts 365 days earlier.
         let eve = 1_735_603_200;
-        assert_eq!(named_range("year", eve, &utc).unwrap().from, eve - 365 * DAY);
+        assert_eq!(
+            named_range("year", eve, &utc).unwrap().from,
+            eve - 365 * DAY
+        );
         // Clocks went forward after midnight: midnight used the old offset.
         let spring = |t| if t >= T0 - 5 * HOUR { HOUR } else { 0 };
-        assert_eq!(named_range("today", T0, &spring).unwrap().from, T0 - 8 * HOUR);
+        assert_eq!(
+            named_range("today", T0, &spring).unwrap().from,
+            T0 - 8 * HOUR
+        );
     }
 
     fn io_sample(name: &str, write: u64) -> IoSample {
-        let io = IoByTarget { pool: Io { read: 0, write }, ..IoByTarget::default() };
+        let io = IoByTarget {
+            pool: Io { read: 0, write },
+            ..IoByTarget::default()
+        };
         let id = ContainerId::parse(&"a".repeat(64)).unwrap();
         IoSample {
             span_secs: 60,
-            containers: vec![ContainerIo { id, name: name.into(), io }],
+            containers: vec![ContainerIo {
+                id,
+                name: name.into(),
+                io,
+            }],
             ..IoSample::default()
         }
     }
@@ -555,13 +827,23 @@ mod tests {
     fn every_ring_gives_the_same_total() {
         let mut h = History::default();
         for i in 0..200 {
-            h.record_io(T0 + i * 60, 0, &io_sample("plex", 10));
+            h.record_io(T0 + i * 60, UTC, &io_sample("plex", 10));
         }
-        for ring in 0..3 {
-            let sum: u64 = h.rings[ring].iter().flat_map(|b| &b.containers).map(|c| c.1.pool.write).sum();
+        for ring in &h.rings {
+            let sum: u64 = ring
+                .iter()
+                .flat_map(|b| &b.containers)
+                .map(|c| c.1.pool.write)
+                .sum();
             assert_eq!(sum, 2000);
         }
-        let report = h.report(Range { from: T0, to: T0 + DAY }, 10);
+        let report = h.report(
+            Range {
+                from: T0,
+                to: T0 + DAY,
+            },
+            10,
+        );
         assert_eq!(report.containers[0].value.pool.write, 2000);
         assert!(report.points.len() <= 11);
     }
@@ -570,7 +852,7 @@ mod tests {
     fn rings_stay_bounded_and_round_trip() {
         let mut h = History::default();
         for i in 0..3000 {
-            h.record_io(T0 + i * FINE, 0, &io_sample(&format!("c{}", i % 7), 1));
+            h.record_io(T0 + i * FINE, UTC, &io_sample(&format!("c{}", i % 7), 1));
         }
         assert_eq!(h.rings[0].len(), KEEP[0]);
         let copy = History::decode(&h.encode()).unwrap();
@@ -584,24 +866,229 @@ mod tests {
     #[test]
     fn unused_names_are_forgotten_without_mixing_up_the_rest() {
         let mut h = History::default();
-        h.record_io(T0, 0, &io_sample("old", 5));
-        h.record_io(T0 + 2000 * DAY, 0, &io_sample("kept", 7));
+        h.record_io(T0, UTC, &io_sample("old", 5));
+        h.record_io(T0 + 2000 * DAY, UTC, &io_sample("kept", 7));
         h.rings.iter_mut().for_each(|r| drop(r.pop_front()));
         h.forget_unused_names();
         assert_eq!(h.names, ["kept"]);
-        let r = h.report(Range { from: T0, to: T0 + 3000 * DAY }, 10);
-        assert_eq!((r.containers[0].name.as_str(), r.containers[0].value.pool.write), ("kept", 7));
+        let r = h.report(
+            Range {
+                from: T0,
+                to: T0 + 3000 * DAY,
+            },
+            10,
+        );
+        assert_eq!(
+            (
+                r.containers[0].name.as_str(),
+                r.containers[0].value.pool.write
+            ),
+            ("kept", 7)
+        );
     }
 
     #[test]
     fn folder_growth_compares_scan_days() {
         let mut h = History::default();
-        h.record_folders(T0 - DAY, 0, vec![("media".into(), 10 * GB), ("gone".into(), GB)]);
+        h.record_folders(
+            T0 - DAY,
+            UTC,
+            vec![("media".into(), 10 * GB), ("gone".into(), 3 * GB)],
+            GB,
+            0,
+            0,
+        );
         assert!(h.folder_growth(all()).is_none());
-        h.record_folders(T0, 0, vec![("media".into(), 14 * GB), ("new".into(), 2 * GB)]);
-        let (_, _, rows) = h.folder_growth(all()).unwrap();
-        assert_eq!(rows[0], ("media".into(), 14 * GB, 4 * GB as i64));
-        assert!(rows.contains(&("gone".into(), 0, -(GB as i64))));
-        assert!(rows.contains(&("new".into(), 2 * GB, 2 * GB as i64)));
+        h.record_folders(
+            T0,
+            UTC,
+            vec![("media".into(), 14 * GB), ("new".into(), 2 * GB)],
+            GB,
+            0,
+            0,
+        );
+        let rows = h.folder_growth(all()).unwrap().rows;
+        assert_eq!(
+            rows[0],
+            ("media".into(), Some(14 * GB), 4 * GB as i64, false)
+        );
+        // Neither is known to have been empty on the other day, only below 1 GB.
+        assert!(rows.contains(&("gone".into(), None, -2 * GB as i64, true)));
+        assert!(rows.contains(&("new".into(), Some(2 * GB), GB as i64, true)));
+    }
+
+    #[test]
+    fn a_folder_pushed_off_the_list_is_not_reported_as_deleted() {
+        let mut h = History::default();
+        let mut folders: Vec<_> = (0..MAX_FOLDERS_PER_DAY)
+            .map(|i| (format!("f{i}"), 10 * GB))
+            .collect();
+        h.record_folders(T0 - DAY, UTC, folders.clone(), GB, 0, 0);
+        folders.push(("huge".into(), 500 * GB));
+        h.record_folders(T0, UTC, folders, GB, 0, 0);
+        let rows = h.folder_growth(all()).unwrap().rows;
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].0.as_str(), rows[0].1), ("huge", Some(500 * GB)));
+    }
+
+    #[test]
+    fn a_disk_that_left_or_grew_is_not_growth() {
+        let mut h = History::default();
+        let cache = || disk("cache", GB);
+        h.record_space(T0, UTC, &[cache(), disk("disk1", 100 * GB)]);
+        h.record_space(T0 + FINE, UTC, &[cache()]);
+        h.record_space(T0 + 2 * FINE, UTC, &[cache(), disk("disk1", 400 * GB)]);
+        assert_eq!(h.change(all()), Change::default());
+        let mut grown = disk("disk1", 400 * GB);
+        grown.size += 40 * GB;
+        grown.free += 40 * GB;
+        h.record_space(T0 + 3 * FINE, UTC, &[cache(), grown]);
+        assert_eq!(h.change(all()), Change::default());
+    }
+
+    #[test]
+    fn setting_the_clock_back_keeps_totals_and_order() {
+        let mut h = History::default();
+        h.record_io(T0 + DAY, UTC, &io_sample("plex", 5));
+        h.record_io(T0 + DAY + HOUR, UTC, &io_sample("plex", 6));
+        h.record_io(T0, UTC, &io_sample("plex", 7));
+        let today = Range {
+            from: T0 - 8 * HOUR,
+            to: T0 + 1,
+        };
+        assert_eq!(h.report(today, 10).containers[0].value.pool.write, 18);
+        assert!(h.rings.iter().all(|ring| ring.len() == 1));
+        assert_eq!(h.since, T0);
+    }
+
+    #[test]
+    fn thinned_out_history_answers_from_a_ring_that_still_has_it() {
+        let mut h = History::default();
+        for i in 0..12 {
+            h.record_io(T0 + i * FINE, UTC, &io_sample("plex", 1));
+        }
+        h.rings[0].drain(..6);
+        let hour = Range {
+            from: T0,
+            to: T0 + HOUR,
+        };
+        assert_eq!(h.report(hour, 10).containers[0].value.pool.write, 12);
+    }
+
+    #[test]
+    fn a_day_with_a_clock_change_is_one_day() {
+        // Central European Time: on 2026-10-25 01:00 UTC the offset falls from 2 h to 1 h.
+        let change = 1_792_890_000;
+        let offset = |t: Time| if t < change { 2 * HOUR } else { HOUR };
+        let start = change - 3 * HOUR; // local midnight
+        let mut h = History::default();
+        for i in 0..25 {
+            h.record_io(start + i * HOUR + 60, &offset, &io_sample("plex", 1));
+        }
+        assert_eq!(h.rings[2].len(), 1);
+        assert_eq!(h.rings[2][0].start, start);
+        h.record_io(start + 25 * HOUR, &offset, &io_sample("plex", 1));
+        assert_eq!(h.rings[2].len(), 2);
+        let day = day_range("2026-10-25", "2026-10-25", &offset).unwrap();
+        assert_eq!((day.from, day.to), (start, start + 25 * HOUR));
+        // Half-hour zones: hours start on the local hour.
+        let india = |_| 11 * HOUR / 2;
+        assert_eq!((bucket_start(1, T0, &india) + 11 * HOUR / 2) % HOUR, 0);
+    }
+
+    #[test]
+    fn dates_convert_both_ways_and_bad_ones_are_refused() {
+        for day in (0..80_000).step_by(17) {
+            let (y, m, d) = civil(day);
+            assert_eq!(day_number(&format!("{y:04}-{m:02}-{d:02}")), Some(day));
+        }
+        for bad in [
+            "",
+            "2026",
+            "2026-02-30",
+            "2026-13-01",
+            "x-1-1",
+            "2026-01-01-01",
+            "-1-1-1",
+        ] {
+            assert_eq!(day_number(bad), None, "{bad}");
+        }
+        assert!(day_range("2026-02-02", "2026-02-01", UTC).is_none());
+    }
+
+    #[test]
+    fn folders_are_not_compared_across_different_exclusions() {
+        let mut h = History::default();
+        h.record_folders(T0 - DAY, UTC, vec![("a".into(), 9 * GB)], GB, 1, 0);
+        h.record_folders(T0, UTC, vec![], GB, 2, 0);
+        assert!(h.folder_growth(all()).is_none());
+    }
+
+    #[test]
+    fn a_rolled_back_clock_keeps_the_latest_space_used() {
+        let mut h = History::default();
+        for i in 0..3 {
+            let used = (100 + i as u64) * GB;
+            h.record_space(T0 + i * FINE, UTC, &[disk("disk1", used)]);
+        }
+        h.record_io(T0, UTC, &io_sample("plex", 1));
+        assert_eq!(h.report(all(), 10).points[0].used, 102 * GB);
+        assert_eq!(h.change(all()).added, 2 * GB);
+    }
+
+    #[test]
+    fn enlarging_a_zfs_pool_removes_nothing() {
+        let mut h = History::default();
+        let mut pool = disk("tank", 100 * GB);
+        pool.fs_type = "zfs".into();
+        h.record_space(T0, UTC, &[pool.clone()]);
+        pool.size += 40 * GB;
+        pool.free += 40 * GB;
+        h.record_space(T0 + FINE, UTC, &[pool.clone()]);
+        pool.free -= 5 * GB;
+        h.record_space(T0 + 2 * FINE, UTC, &[pool]);
+        let grown = Change {
+            added: 5 * GB,
+            removed: 0,
+        };
+        assert_eq!(h.change(all()), grown);
+    }
+
+    #[test]
+    fn whichever_ring_kept_the_most_answers() {
+        let mut h = History::default();
+        for i in 0..12 {
+            h.record_io(T0 + HOUR - 60 + i * FINE, UTC, &io_sample("plex", 1));
+        }
+        h.rings[0].drain(..2);
+        h.rings[1].drain(..1);
+        h.rings[2].clear();
+        for days in [1, 50] {
+            let range = Range {
+                from: T0 + HOUR - days * DAY,
+                to: T0 + DAY,
+            };
+            let report = h.report(range, 100);
+            assert_eq!(report.containers[0].value.pool.write, 11, "{days}");
+        }
+    }
+
+    #[test]
+    fn midnight_that_happens_twice_or_never() {
+        let noon = 20_000 * DAY + DAY / 2;
+        // Clocks go from 01:00 back to 00:00: the day starts at the first midnight.
+        let twice = |t: Time| if t < 20_000 * DAY + HOUR { 0 } else { -HOUR };
+        // Clocks go from 00:00 to 01:00: the day starts at the change.
+        let never = |t: Time| if t < 20_000 * DAY { 0 } else { HOUR };
+        for offset in [&twice as OffsetAt, &never] {
+            assert_eq!(midnight(20_000, offset), 20_000 * DAY);
+            assert_eq!(
+                named_range("today", noon, offset).unwrap().from,
+                20_000 * DAY
+            );
+            assert_eq!(bucket_start(2, noon, offset), 20_000 * DAY);
+        }
+        let day = day_range("2024-10-04", "2024-10-04", &twice).unwrap();
+        assert_eq!((day.from, day.to), (20_000 * DAY, 20_001 * DAY + HOUR));
     }
 }

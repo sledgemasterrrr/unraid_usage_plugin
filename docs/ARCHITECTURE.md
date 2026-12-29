@@ -86,7 +86,7 @@ Stacked devices (loop on pool, dm-crypt on md) can report the same bytes twice; 
 
 ## 5. History
 
-In memory: 5-minute points for 48 h, hourly for 90 days, daily for 5 years. Persisted as
+In memory: 5-minute points for 48 h, hourly for 40 days, daily for 5 years. Persisted as
 one compressed, checksummed snapshot written alternately to slot A and slot B (pre-opened
 descriptors of preallocated files, so no rename, resize or delete is needed; a torn write leaves
 the other slot valid). The header carries magic, schema, generation, length and checksum. Flushed every 6 h and at shutdown. Default location is the flash config folder; selectable.
@@ -96,7 +96,24 @@ combined total: adding and deleting the same amount within one interval cancels 
 While the mover runs, samples are held so a move is not counted as add + remove. A disk that
 appears, disappears or changes size contributes no change for that interval.
 
-Memory is bounded: the scan streams, and folds folders under 50 MB into their parent.
+Before each disk, after each pause, and every 50 ms of work, the scanner checks whether the disk is
+awake and free for use. A scan that fails is not tried again for an hour. Results are also kept in a file in RAM (`/var/run/usagelens`), so
+restarting the service or the array does not read the disks again; a reboot does, once.
+
+Memory is bounded: the scan streams, and folds folders under 50 MB into their parent. One budget
+(40 MB of large files, 30 MB of folders) is divided over all disks; if it runs out, the smallest
+entries go first and the page says so.
+
+Disks are recognised by a checksum of Unraid's disk id, not by name or size, so a replacement starts
+with a clean slate. Folder growth is recorded only when every disk has a complete scan of the same set
+of disks. The disks are scanned one after the other, so a folder that moves in between is counted twice or not at
+all. Free space cannot reveal that, because other files may take its place. But whatever moves must be
+written, so the kernel's count of bytes written since the first of these scans limits the error. Only
+changes of at least four times that are shown. A disk without a single write since its scan
+counts as up to date, however old the scan is. These counters and the kept scans both end with a reboot.
+The limit does not hold if the data was written before the first scan and only renamed between two
+scans, or if a snapshot keeps a source whose copy was already under way. The list is therefore
+labelled as an estimate. The totals of data added and removed do not depend on scans at all.
 
 ## 6. Diagnostics
 
@@ -110,6 +127,11 @@ Each finding is **confirmed** (directly observed) or **suspected** (a pattern). 
 is only confirmed if the container really has data there in its writable layer.
 
 ## 7. Who built what
+
+Each side reviewed the other's code, in rounds. Codex's first review of Claude's half found 25
+problems, three of them in the start-up code that still runs as root; the second found that some
+fixes were incomplete; the third found four more. Each now has a test that failed before its fix.
+The tests in `tests/integration.sh` replay the dangerous ones.
 
 Claude leads and has final say: contract, sandbox and broker, history, scanner, API, web UI,
 packaging, CI. Codex (gpt-6.3-astra): Unraid state parsing, Docker parsing, telemetry and

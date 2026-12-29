@@ -1,30 +1,41 @@
 //! Shared state and the background workers.
 
 use crate::broker::{self, Client};
-use crate::config::Config;
+use crate::config::{Config, Schedule};
 use crate::diagnose::diagnose;
 use crate::docker::{self, Query};
 use crate::history::{History, Range};
 use crate::library::{self, Scans};
 use crate::model::*;
-use crate::store::Store;
-use crate::telemetry::Telemetry;
+use crate::scan::DiskScan;
+use crate::store::{crc32, Cache, Store};
+use crate::telemetry::{written, Telemetry};
 use crate::{scan, sys, unraid};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
-use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SAMPLE_SECS: Time = 60;
 const SPACE_SECS: Time = 300;
 const DOCKER_DETAIL_SECS: Time = 6 * 3600;
+const DOCKER_RETRY_SECS: Time = 600;
 const FINDINGS_SECS: Time = 600;
 /// Look inside a container's own layer only when it is at least this big.
 const INSPECT_LAYER_BYTES: u64 = 200 << 20;
 /// Below this the clock has not been set yet (servers without a battery-backed clock).
-const SANE_CLOCK: Time = 1_700_000_000;
+const SANE_CLOCK: Time = 1_790_000_000;
+/// How long to wait for network time when the clock is far behind the history.
+const CLOCK_WAIT: Duration = Duration::from_secs(3600);
+/// Bits of `App::hold`.
+const PARITY: u8 = 1;
+const MOVER: u8 = 2;
+/// Folders smaller than this are not tracked over time.
+const GROWTH_FLOOR: u64 = 1 << 30;
+/// Pause after a scan that did not finish, before trying that disk again by itself.
+const SCAN_RETRY: Duration = Duration::from_secs(3600);
 const DOCKER_ROOT: &str = "/var/lib/docker";
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -44,10 +55,20 @@ pub struct DockerState {
     pub logs: HashMap<ContainerId, u64>,
     pub layers: HashMap<ContainerId, Vec<LayerEntry>>,
     pub findings: Vec<Finding>,
-    pub error: Option<String>,
+    /// Why Docker cannot be reached.
+    pub offline: Option<String>,
+    /// Why the last measurement failed. Older sizes stay visible.
+    pub measure_error: Option<String>,
     /// When sizes were last measured.
     pub measured: Time,
     pub measuring: bool,
+}
+
+enum ScanResult {
+    /// Not due, or the disk is asleep.
+    NotNow,
+    Failed,
+    Done,
 }
 
 #[derive(Default)]
@@ -66,7 +87,7 @@ pub struct App {
     pub roots: Roots,
     pub started: Time,
     state: Mutex<State>,
-    /// 0 = go, 1 = parity, 2 = mover.
+    /// What needs the disks now: [`PARITY`], [`MOVER`], both or nothing.
     hold: AtomicU8,
     /// 0 = none, 1 = awake disks, 2 = all disks.
     scan_request: AtomicU8,
@@ -74,7 +95,9 @@ pub struct App {
 }
 
 pub fn now() -> Time {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as Time)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as Time)
 }
 
 /// Sleep in short steps so a stop request is noticed within a second.
@@ -87,13 +110,20 @@ fn nap(seconds: u64) {
     }
 }
 
+fn all_devices(disks: &[Disk]) -> Vec<String> {
+    disks.iter().flat_map(|d| d.devices.clone()).collect()
+}
+
 impl App {
     pub fn new(config: Config, roots: Roots, history: History) -> Self {
         Self {
             config,
             roots,
             started: now(),
-            state: Mutex::new(State { history, ..State::default() }),
+            state: Mutex::new(State {
+                history,
+                ..State::default()
+            }),
             hold: AtomicU8::new(0),
             scan_request: AtomicU8::new(0),
             docker_request: AtomicBool::new(false),
@@ -119,22 +149,32 @@ impl App {
         let mut telemetry = Telemetry::new(self.roots.clone(), self.config.estimate_shares);
         let mut known_free: HashMap<String, (u64, u64)> = HashMap::new();
         let (mut next_sample, mut next_space) = (0, 0);
-        let mut next_flush = now() + self.config.flush_hours * 3600;
+        let flush_secs = self.config.flush_hours * 3600;
+        let mut next_flush = now() + flush_secs;
+        let up = Instant::now();
         while !sys::stopping() {
             let now = now();
             // A clock set backwards must not silence us until it catches up.
             next_sample = next_sample.min(now + SAMPLE_SECS);
             next_space = next_space.min(now + SPACE_SECS);
+            next_flush = next_flush.min(now + flush_secs);
+            // Far behind our own history: more likely an empty clock battery than time travel.
+            let behind = now + 86_400 < self.state().history.newest();
+            if behind && up.elapsed() < CLOCK_WAIT {
+                nap(5);
+                continue;
+            }
             if now >= next_sample && now >= SANE_CLOCK {
                 next_sample = now + SAMPLE_SECS;
                 self.sample(&mut telemetry, now);
-                if now >= next_space && self.hold.load(Relaxed) != 2 {
+                // Half-way through a move, a file exists twice.
+                if now >= next_space && self.hold.load(Relaxed) & MOVER == 0 {
                     next_space = now + SPACE_SECS;
                     self.sample_space(&mut known_free, now);
                 }
             }
             if now >= next_flush {
-                next_flush = now + self.config.flush_hours * 3600;
+                next_flush = now + flush_secs;
                 self.save(&mut store);
             }
             nap(1);
@@ -150,25 +190,40 @@ impl App {
                 return;
             }
         };
-        let hold = if storage.parity_busy { 1 } else { u8::from(storage.mover_running) * 2 };
-        self.hold.store(hold, Relaxed);
+        self.note_hold(&storage);
         let containers = self.state().docker.containers.clone();
         let io = telemetry.sample(now, &containers, &storage);
         let mut state = self.state();
+        // Before anyone sees the new disk with the old one's folders.
+        state.scans.retain(|name, scan| {
+            let replaced = |d: &Disk| d.name == *name && !d.is_still(scan.identity);
+            !storage.disks.iter().any(replaced)
+        });
         state.storage = storage;
         state.storage_error = None;
         if let Some(io) = io {
-            state.history.record_io(now, sys::utc_offset(now), &io);
+            state
+                .history
+                .record_io(now - SAMPLE_SECS / 2, &sys::utc_offset, &io);
             state.live = io;
         }
     }
 
+    fn note_hold(&self, storage: &Storage) {
+        let parity = if storage.parity_busy { PARITY } else { 0 };
+        let mover = if storage.mover_running { MOVER } else { 0 };
+        self.hold.store(parity | mover, Relaxed);
+    }
+
     fn sample_space(&self, known: &mut HashMap<String, (u64, u64)>, now: Time) {
         let mut disks = self.state().storage.disks.clone();
+        known.retain(|name, _| disks.iter().any(|d| d.name == *name));
         for disk in &mut disks {
             // Nothing can change on a sleeping disk, so do not even ask.
             let cached = known.get(&disk.name).copied().filter(|_| disk.asleep);
-            let Some((size, free)) = cached.or_else(|| sys::fs_space(&disk.mount)) else { continue };
+            let Some((size, free)) = cached.or_else(|| sys::fs_space(&disk.mount)) else {
+                continue;
+            };
             known.insert(disk.name.clone(), (size, free));
             disk.free = free;
             // For ZFS statfs reports only the top dataset's size; Unraid knows the pool's.
@@ -177,7 +232,9 @@ impl App {
             }
         }
         disks.retain(|d| known.contains_key(&d.name));
-        self.state().history.record_space(now, sys::utc_offset(now), &disks);
+        self.state()
+            .history
+            .record_space(now - SAMPLE_SECS / 2, &sys::utc_offset, &disks);
     }
 
     fn save(&self, store: &mut Store) {
@@ -201,87 +258,254 @@ impl App {
 
     // ------------------------------------------------------------ scanning
 
-    pub fn run_scanner(&self) {
+    /// Scans survive a restart of this service, but not a reboot.
+    pub fn restore_scans(&self, cache: &Cache) {
+        let scans = cache
+            .load()
+            .and_then(|b| postcard::from_bytes::<BTreeMap<String, DiskScan>>(&b).ok());
+        self.state().scans = scans
+            .into_iter()
+            .flatten()
+            .map(|(disk, scan)| (disk, Arc::new(scan)))
+            .collect();
+    }
+
+    fn keep_scans(&self, cache: &Cache) {
+        let scans = self.state().scans.clone();
+        let plain: BTreeMap<&String, &DiskScan> = scans.iter().map(|(k, v)| (k, &**v)).collect();
+        let result = postcard::to_allocvec(&plain)
+            .map_err(|e| e.to_string())
+            .and_then(|b| cache.save(&b).map_err(|e| e.to_string()));
+        if let Err(e) = result {
+            eprintln!("could not keep scan results: {e}");
+        }
+    }
+
+    pub fn run_scanner(&self, cache: &Cache) {
         sys::lowest_priority();
         // Right after boot everything is starting up: stay out of the way.
         let uptime = std::fs::read_to_string(self.roots.proc.join("uptime")).unwrap_or_default();
-        let uptime: f64 = uptime.split(' ').next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
-        let start = now() + if uptime < 1800.0 { 600 } else { 10 };
-        let mut tried: HashMap<String, Time> = HashMap::new();
+        let uptime: f64 = uptime
+            .split(' ')
+            .next()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0.0);
+        let wait = Duration::from_secs(if uptime < 1800.0 { 600 } else { 10 });
+        let up = Instant::now();
+        let mut failed: HashMap<String, Instant> = HashMap::new();
+        let mut restored = true;
         while !sys::stopping() {
             nap(5);
+            if restored && self.state().storage.array_started {
+                self.forget_other_disks();
+                restored = false;
+            }
+            self.correct_scan_times();
             let request = self.scan_request.swap(0, Relaxed);
-            if request == 0 && now() < start {
+            if request == 0 && up.elapsed() < wait {
                 continue;
             }
-            for disk in self.disks_to_scan(request, &tried) {
-                if sys::stopping() {
-                    return;
+            let names: Vec<String> = {
+                let state = self.state();
+                state.storage.disks.iter().map(|d| d.name.clone()).collect()
+            };
+            for name in names {
+                let resting = failed.get(&name).is_some_and(|t| t.elapsed() < SCAN_RETRY);
+                if request == 0 && resting {
+                    continue;
                 }
-                tried.insert(disk.name.clone(), now());
-                self.scan_disk(&disk);
+                match self.scan_disk(&name, request) {
+                    ScanResult::NotNow => {}
+                    ScanResult::Failed => drop(failed.insert(name, Instant::now())),
+                    ScanResult::Done => {
+                        failed.remove(&name);
+                        self.forget_other_disks();
+                        self.record_growth();
+                        self.keep_scans(cache);
+                    }
+                }
+            }
+            self.state().scan = ScanStatus::default();
+        }
+    }
+
+    /// Drop results of disks that are gone or were replaced.
+    fn forget_other_disks(&self) {
+        let State { storage, scans, .. } = &mut *self.state();
+        scans.retain(|name, scan| {
+            let same = |d: &Disk| d.name == *name && d.is_still(scan.identity);
+            storage.disks.iter().any(same)
+        });
+    }
+
+    /// After the clock was set back, a scan can seem to lie in the future.
+    fn correct_scan_times(&self) {
+        let now = now();
+        for scan in self.state().scans.values_mut() {
+            if scan.finished > now + 60 {
+                Arc::make_mut(scan).finished = now;
             }
         }
     }
 
-    fn disks_to_scan(&self, request: u8, tried: &HashMap<String, Time>) -> Vec<Disk> {
-        let now = now();
-        let state = self.state();
-        let due = |disk: &&Disk| {
-            let may_touch = !disk.asleep || self.config.wake_disks || request == 2;
-            let time = tried.get(&disk.name).map_or(Some(0), |last| {
-                self.config.next_scan(*last, sys::utc_offset(now))
-            });
-            let first_by_hand = self.config.schedule == crate::config::Schedule::Manual && request == 0;
-            may_touch && !first_by_hand && (request > 0 || time.is_some_and(|t| now >= t))
-        };
-        state.storage.disks.iter().filter(due).cloned().collect()
+    /// Identifies the folders left out, so scans with other settings are not compared.
+    fn scan_rules(&self) -> u32 {
+        use std::os::unix::ffi::OsStrExt;
+        let names = self.config.exclude.iter().map(|p| p.as_os_str().as_bytes());
+        crc32(&names.flat_map(|n| [n, b"\0"]).collect::<Vec<_>>())
     }
 
-    fn scan_disk(&self, disk: &Disk) {
-        let mounts = std::fs::read_to_string(self.roots.proc.join("self/mountinfo")).unwrap_or_default();
-        // If the disk is not mounted, its path is an empty folder in RAM.
-        if !mounts.lines().filter_map(scan::parse_mount).any(|(point, ..)| point == disk.mount) {
+    /// Note the folder sizes of today, to compare them with other days. Only when every disk's
+    /// part is there, and together with how far they can be off.
+    fn record_growth(&self) {
+        let disks = self.state().storage.disks.clone();
+        let free: Vec<u64> = disks
+            .iter()
+            .map(|d| sys::fs_space(&d.mount).map_or(d.free, |s| s.1))
+            .collect();
+        let devices = all_devices(&disks);
+        let written = written(&self.roots, &devices);
+        if devices.is_empty() || disks.iter().any(|d| d.devices.is_empty()) {
             return;
+        }
+        let rules = self.scan_rules();
+        let State { scans, history, .. } = &mut *self.state();
+        // The disks were scanned one after the other. A folder that moved in between is counted
+        // twice or not at all. But whatever moves must be written, so the bytes written since the
+        // first of these scans limit the error. Free space covers what is not yet on disk.
+        let (mut moved, mut changed, mut folded) = (0u64, 0u64, 0u64);
+        let mut identities = Vec::new();
+        for (disk, free) in disks.iter().zip(free) {
+            let Some(scan) = scans.get(&disk.name) else {
+                return;
+            };
+            if scan.incomplete || scan.unreadable > 0 || scan.rules != rules {
+                return;
+            }
+            folded += scan.fold;
+            identities.push(scan.identity);
+            let same =
+                |d: &String| written.contains_key(d) && written.get(d) == scan.written.get(d);
+            if free == scan.free && disk.devices.iter().all(same) {
+                continue; // nothing came or went, so it does not matter how old this scan is
+            }
+            let since_scan = |d| written.get(d)?.checked_sub(*scan.written.get(d)?);
+            let Some(bytes) = devices.iter().map(since_scan).sum::<Option<u64>>() else {
+                return; // a device was exchanged, or the kernel does not count it
+            };
+            moved = moved.max(bytes);
+            changed += scan.free.abs_diff(free);
+        }
+        // Far above the possible error, so that what is shown is also about right.
+        let smallest = moved.max(changed).saturating_mul(4).saturating_add(folded);
+        identities.sort_unstable();
+        let mut key = rules.to_le_bytes().to_vec();
+        key.extend(identities.iter().flat_map(|i| i.to_le_bytes()));
+        let sizes = library::folder_sizes(scans, GROWTH_FLOOR);
+        let (at, offset_at) = (now(), &sys::utc_offset);
+        history.record_folders(at, offset_at, sizes, GROWTH_FLOOR, crc32(&[&key]), smallest);
+    }
+
+    /// Whether this disk may be read now. Decided from Unraid's current state each time, because
+    /// a scan of the disk before it may have taken hours.
+    fn may_read(&self, name: &str, wake: bool) -> Option<Disk> {
+        let storage = unraid::read_storage(&self.roots).ok()?;
+        self.note_hold(&storage);
+        let disk = storage.disks.into_iter().find(|d| d.name == name)?;
+        (storage.array_started && (wake || !disk.asleep)).then_some(disk)
+    }
+
+    fn is_due(&self, scan: &DiskScan, now: Time) -> bool {
+        let next = self.config.next_scan(scan.finished, sys::utc_offset(now));
+        next.is_some_and(|t| now >= t)
+    }
+
+    /// Scan one disk if it is due or asked for.
+    fn scan_disk(&self, name: &str, request: u8) -> ScanResult {
+        let wake = self.config.wake_disks || request == 2;
+        let automatic = self.config.schedule != Schedule::Manual;
+        let last = self.state().scans.get(name).cloned();
+        let due = last.map_or(automatic, |scan| self.is_due(&scan, now()));
+        if request == 0 && !due {
+            return ScanResult::NotNow;
+        }
+        let Some(mut disk) = self.may_read(name, wake) else {
+            return ScanResult::NotNow;
+        };
+        // Wait here first: after a long wait the disk may be asleep, or another disk.
+        if self.hold.load(Relaxed) != 0 {
+            if !self.wait_for_quiet(name, &scan::Progress::default(), wake) {
+                return ScanResult::NotNow;
+            }
+            match self.may_read(name, wake) {
+                Some(fresh) => disk = fresh,
+                None => return ScanResult::NotNow,
+            }
+        }
+        let mounts =
+            std::fs::read_to_string(self.roots.proc.join("self/mountinfo")).unwrap_or_default();
+        // If the disk is not mounted, its path is an empty folder in RAM.
+        if !mounts
+            .lines()
+            .filter_map(scan::parse_mount)
+            .any(|(point, ..)| point == disk.mount)
+        {
+            return ScanResult::Failed;
         }
         let options = scan::Options {
             min_file: self.config.min_file_mb << 20,
             exclude: &self.config.exclude,
             foreign_mounts: &scan::foreign_mounts(&mounts, &disk.mount),
             rest_percent: self.config.rest_percent,
+            limits: scan::Limits::for_disks(self.state().storage.disks.len()),
         };
-        let mut gate = |progress: &scan::Progress| self.wait_for_quiet(&disk.name, progress);
-        let result = scan::scan(&disk.mount, now(), &options, &mut gate);
-        let mut state = self.state();
-        state.scan = ScanStatus::default();
-        let Some(result) = result else { return };
-        state.scans.insert(disk.name.clone(), result);
-        // Forget disks that no longer exist, and record growth only from complete pictures.
-        let names: Vec<String> = state.storage.disks.iter().map(|d| d.name.clone()).collect();
-        state.scans.retain(|name, _| names.contains(name));
-        if names.iter().all(|n| state.scans.contains_key(n)) {
-            let now = now();
-            let sizes = library::folder_sizes(&state.scans, 1 << 30);
-            state.history.record_folders(now, sys::utc_offset(now), sizes);
-        }
+        let mut gate = |progress: &scan::Progress| self.wait_for_quiet(name, progress, wake);
+        // From before the scan, so that changes during the scan are noticed too.
+        let free = sys::fs_space(&disk.mount).map_or(0, |s| s.1);
+        let written = written(&self.roots, &all_devices(&self.state().storage.disks));
+        let Some(mut result) = scan::scan(&disk.mount, now(), &options, &mut gate) else {
+            return ScanResult::Failed;
+        };
+        result.free = free;
+        result.written = written;
+        result.identity = disk.identity;
+        result.rules = self.scan_rules();
+        self.state().scans.insert(name.to_owned(), Arc::new(result));
+        ScanResult::Done
     }
 
-    /// Between folders: report progress and wait while parity check or mover needs the disks.
-    fn wait_for_quiet(&self, disk: &str, progress: &scan::Progress) -> bool {
+    /// During a scan: report progress, and wait while a parity check or the mover needs the
+    /// disks. `false` ends the scan: we are stopping, or the disk went to sleep meanwhile.
+    fn wait_for_quiet(&self, name: &str, progress: &scan::Progress, wake: bool) -> bool {
+        let mut waited = false;
         loop {
-            let waiting = match self.hold.load(Relaxed) {
-                0 => None,
-                1 => Some("parity check"),
-                _ => Some("mover"),
-            };
-            self.state().scan = ScanStatus { disk: Some(disk.to_owned()), progress: *progress, waiting };
             if sys::stopping() {
                 return false;
             }
-            if waiting.is_none() {
-                return true;
+            let hold = self.hold.load(Relaxed);
+            let waiting = match hold {
+                0 => None,
+                h if h & PARITY != 0 => Some("parity check"),
+                _ => Some("mover"),
+            };
+            {
+                let mut state = self.state();
+                state.scan = ScanStatus {
+                    disk: Some(name.to_owned()),
+                    progress: *progress,
+                    waiting,
+                };
+                let asleep = |d: &Disk| d.name == name && d.asleep;
+                if !wake && state.storage.disks.iter().any(asleep) {
+                    return false;
+                }
             }
-            std::thread::sleep(Duration::from_secs(2));
+            if hold == 0 {
+                // It may have gone to sleep during the wait, so look again before reading.
+                return !waited || self.may_read(name, wake).is_some();
+            }
+            waited = true;
+            std::thread::sleep(Duration::from_secs(1));
         }
     }
 
@@ -291,25 +515,35 @@ impl App {
         let (mut next_detail, mut next_findings) = (0, 0);
         while !sys::stopping() {
             if !broker::docker_present() {
-                self.state().docker = DockerState { error: Some("Docker is not running".into()), ..DockerState::default() };
+                self.state().docker = DockerState {
+                    offline: Some("Docker is not running.".into()),
+                    ..DockerState::default()
+                };
                 next_detail = 0;
                 nap(15);
                 continue;
             }
             let now = now();
             let asked = self.docker_request.swap(false, Relaxed);
-            let result = if asked || now >= next_detail {
-                next_detail = now + DOCKER_DETAIL_SECS;
-                next_findings = 0;
+            // As above: a clock set backwards must not silence us.
+            next_detail = next_detail.min(now + DOCKER_DETAIL_SECS);
+            next_findings = next_findings.min(now + FINDINGS_SECS);
+            let listed = self.list_containers(&mut client);
+            let reachable = listed.is_ok();
+            self.state().docker.offline = listed.err();
+            if reachable && (asked || now >= next_detail) {
                 self.state().docker.measuring = true;
-                self.measure_docker(&mut client)
-            } else {
-                self.list_containers(&mut client)
-            };
-            {
+                let result = self.measure_docker(&mut client);
+                next_findings = 0;
+                next_detail = now
+                    + if result.is_ok() {
+                        DOCKER_DETAIL_SECS
+                    } else {
+                        DOCKER_RETRY_SECS
+                    };
                 let mut state = self.state();
                 state.docker.measuring = false;
-                state.docker.error = result.err();
+                state.docker.measure_error = result.err();
             }
             if now >= next_findings {
                 next_findings = now + FINDINGS_SECS;
@@ -336,23 +570,30 @@ impl App {
     }
 
     fn measure_docker(&self, client: &mut Client) -> Result<(), String> {
-        // Names first, so telemetry can start while sizes are being measured.
-        self.list_containers(client)?;
         let containers = docker::parse_containers(&client.ask(&Query::ContainersWithSize)?)?;
         let usage = docker::parse_usage(&client.ask(&Query::DiskUsage)?)?;
         let mut layers = HashMap::new();
-        for c in containers.iter().filter(|c| c.layer_bytes >= Some(INSPECT_LAYER_BYTES)) {
+        for c in containers
+            .iter()
+            .filter(|c| c.layer_bytes >= Some(INSPECT_LAYER_BYTES))
+        {
             // A container removed meanwhile is not an error for the others.
             if let Ok(entries) = self.inspect_layer(client, c) {
                 layers.insert(c.id.clone(), entries);
             }
         }
-        let logs = containers.iter().map(|c| (c.id.clone(), log_bytes(&c.id))).collect();
-        let mounts = std::fs::read_to_string(self.roots.proc.join("self/mountinfo")).unwrap_or_default();
+        let logs = containers
+            .iter()
+            .map(|c| (c.id.clone(), log_bytes(&c.id)))
+            .collect();
+        let mounts =
+            std::fs::read_to_string(self.roots.proc.join("self/mountinfo")).unwrap_or_default();
         let is_image = mounts
             .lines()
             .filter_map(scan::parse_mount)
-            .any(|(point, _, source)| point == Path::new(DOCKER_ROOT) && source.starts_with("/dev/loop"));
+            .any(|(point, _, source)| {
+                point == Path::new(DOCKER_ROOT) && source.starts_with("/dev/loop")
+            });
         let mut state = self.state();
         state.docker.containers = containers;
         state.docker.usage = Some(usage);
@@ -382,13 +623,32 @@ impl App {
     }
 
     fn refresh_findings(&self) {
-        let mounts = std::fs::read_to_string(self.roots.proc.join("self/mountinfo")).unwrap_or_default();
-        let points: Vec<PathBuf> = mounts.lines().filter_map(scan::parse_mount).map(|m| m.0).collect();
+        let mounts =
+            std::fs::read_to_string(self.roots.proc.join("self/mountinfo")).unwrap_or_default();
+        let points: Vec<PathBuf> = mounts
+            .lines()
+            .filter_map(scan::parse_mount)
+            .map(|m| m.0)
+            .collect();
         let (storage, docker, day, share_usage) = {
             let state = self.state();
             let now = now();
-            let day = state.history.report(Range { from: now - 86_400, to: now + 1 }, 1).containers;
-            (state.storage.clone(), state.docker.clone(), day, library::share_usage(&state.scans))
+            let day = state
+                .history
+                .report(
+                    Range {
+                        from: now - 86_400,
+                        to: now + 1,
+                    },
+                    1,
+                )
+                .containers;
+            (
+                state.storage.clone(),
+                state.docker.clone(),
+                day,
+                library::share_usage(&state.scans),
+            )
         };
         let host_paths = docker
             .containers
@@ -426,7 +686,10 @@ impl App {
 /// pool are checked for existence, because looking could wake an array disk.
 fn classify(source: &str, storage: &Storage, mount_points: &[PathBuf]) -> HostPath {
     let path = Path::new(source);
-    let mount = mount_points.iter().filter(|m| path.starts_with(m)).max_by_key(|m| m.as_os_str().len());
+    let mount = mount_points
+        .iter()
+        .filter(|m| path.starts_with(m))
+        .max_by_key(|m| m.as_os_str().len());
     let mount = mount.map_or(Path::new("/"), PathBuf::as_path);
     if path.starts_with("/mnt/user") || path.starts_with("/mnt/user0") {
         return HostPath::UserShare;
@@ -443,7 +706,11 @@ fn classify(source: &str, storage: &Storage, mount_points: &[PathBuf]) -> HostPa
     }
     if path.starts_with("/mnt") {
         let in_ram = mount == Path::new("/") || mount == Path::new("/mnt");
-        return if in_ram { HostPath::Ram } else { HostPath::External };
+        return if in_ram {
+            HostPath::Ram
+        } else {
+            HostPath::External
+        };
     }
     HostPath::Other
 }
@@ -454,16 +721,254 @@ fn log_bytes(id: &ContainerId) -> u64 {
     let dir = Path::new(DOCKER_ROOT).join("containers").join(id.as_str());
     let files = |dir: &Path| {
         let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
-        entries.filter_map(|e| Some((e.file_name(), e.metadata().ok()?))).collect::<Vec<_>>()
+        entries
+            .filter_map(|e| Some((e.file_name(), e.metadata().ok()?)))
+            .collect::<Vec<_>>()
     };
-    let json = files(&dir).into_iter().filter(|(name, _)| name.to_string_lossy().contains("-json.log"));
+    let json = files(&dir)
+        .into_iter()
+        .filter(|(name, _)| name.to_string_lossy().contains("-json.log"));
     let local = files(&dir.join("local-logs")).into_iter();
-    json.chain(local).filter(|(_, m)| m.is_file()).map(|(_, m)| m.blocks() * 512).sum()
+    json.chain(local)
+        .filter(|(_, m)| m.is_file())
+        .map(|(_, m)| m.blocks() * 512)
+        .sum()
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
+
+    const GB: u64 = 1 << 30;
+
+    fn disk(name: &str, identity: u32, free: u64) -> Disk {
+        Disk {
+            name: name.into(),
+            kind: DiskKind::Array,
+            mount: format!("/mnt/{name}").into(),
+            fs_type: "xfs".into(),
+            size: 1000 * GB,
+            free,
+            rotational: true,
+            asleep: false,
+            devices: vec!["sdb".into()],
+            identity,
+        }
+    }
+
+    /// A scan that found `media` with this many bytes.
+    fn scan_of(app: &App, disk: &Disk, media: u64) -> Arc<DiskScan> {
+        let folder = scan::Folder {
+            name: "media".into(),
+            bytes: media,
+            ..scan::Folder::default()
+        };
+        Arc::new(DiskScan {
+            root: scan::Folder {
+                bytes: media,
+                children: vec![folder],
+                ..scan::Folder::default()
+            },
+            finished: now(),
+            free: disk.free,
+            identity: disk.identity,
+            rules: app.scan_rules(),
+            fold: scan::FOLD_BYTES,
+            ..DiskScan::default()
+        })
+    }
+
+    /// A server with two disks. Yesterday `media` had 100 GB, all on disk1.
+    struct Server {
+        app: App,
+        proc: PathBuf,
+        written: [u64; 2],
+    }
+
+    impl Server {
+        fn new(name: &str) -> Self {
+            let name = format!("usagelens-{name}-{}", std::process::id());
+            let proc = std::env::temp_dir().join(name);
+            std::fs::create_dir_all(&proc).unwrap();
+            let roots = Roots {
+                proc: proc.clone(),
+                ..Roots::default()
+            };
+            let app = App::new(Config::default(), roots, History::default());
+            let mut server = Self {
+                app,
+                proc,
+                written: [900 * GB; 2],
+            };
+            server.write(0, 0);
+            let mut disks = [disk("disk1", 1, 500 * GB), disk("disk2", 2, 500 * GB)];
+            disks[1].devices = vec!["sdc".into()];
+            server.app.state().storage.disks = disks.to_vec();
+            server.scan(0, 100 * GB);
+            server.scan(1, 0);
+            server.app.record_growth();
+            server.app.state().history.age_folders(86_400);
+            server
+        }
+
+        fn write(&mut self, disk: usize, bytes: u64) {
+            self.written[disk] += bytes;
+            let line = |name, bytes| format!("8 0 {name} 1 1 1 1 1 1 {} 1\n", bytes / 512);
+            let text = line("sdb", self.written[0]) + &line("sdc", self.written[1]);
+            std::fs::write(self.proc.join("diskstats"), text).unwrap();
+            if let Some(disk) = self.app.state().storage.disks.get_mut(disk) {
+                disk.free -= bytes;
+            }
+        }
+
+        fn delete(&mut self, disk: usize, bytes: u64) {
+            self.app.state().storage.disks[disk].free += bytes;
+        }
+
+        /// Scan a disk on which `media` has this many bytes now.
+        fn scan(&self, disk: usize, media: u64) {
+            let disks = self.app.state().storage.disks.clone();
+            let mut scan = scan_of(&self.app, &disks[disk], media);
+            Arc::make_mut(&mut scan).written = written(&self.app.roots, &all_devices(&disks));
+            let name = disks[disk].name.clone();
+            self.app.state().scans.insert(name, scan);
+        }
+
+        /// What the page shows for `media`; `None` if nothing can be compared.
+        fn growth(&self) -> Option<Vec<i64>> {
+            self.app.record_growth();
+            let range = Range {
+                from: now() - 86_400,
+                to: now() + 1,
+            };
+            let growth = self.app.state().history.folder_growth(range)?;
+            Some(growth.rows.into_iter().map(|row| row.2).collect())
+        }
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.proc);
+        }
+    }
+
+    #[test]
+    fn data_moved_between_disks_is_not_growth() {
+        // How much was moved, and how much else was then saved in its place.
+        let cases = [
+            (GB / 16, 0),
+            (100 * GB, 0),
+            (100 * GB, 80 * GB),
+            (100 * GB, 100 * GB),
+        ];
+        for (moved, refilled) in cases {
+            let mut server = Server::new("moved");
+            server.scan(0, 100 * GB);
+            server.write(1, moved);
+            server.delete(0, moved);
+            server.write(0, refilled);
+            server.scan(1, moved);
+            assert_eq!(server.growth(), Some(vec![]), "{moved} {refilled}");
+            // A scan of the other disk completes the picture.
+            server.scan(0, 100 * GB - moved);
+            server.write(0, 5 * GB);
+            assert_eq!(server.growth(), Some(vec![]), "{moved} {refilled}");
+        }
+    }
+
+    #[test]
+    fn a_part_that_became_too_small_to_list_is_not_a_loss() {
+        let server = Server::new("folded");
+        // `media/tv` is mostly on disk2. The part on disk1 is listed only while it is large.
+        let scan = |parts: [u64; 2]| {
+            for (disk, bytes) in parts.into_iter().enumerate() {
+                server.scan(disk, 100 * GB + bytes);
+                let tv = scan::Folder {
+                    name: "tv".into(),
+                    bytes,
+                    ..scan::Folder::default()
+                };
+                let scans = &mut server.app.state().scans;
+                let scan = scans.get_mut(["disk1", "disk2"][disk]).unwrap();
+                if bytes >= scan::FOLD_BYTES {
+                    Arc::make_mut(scan).root.children[0].children.push(tv);
+                }
+            }
+        };
+        const MB: u64 = 1 << 20;
+        scan([96 * MB, 100 * GB]);
+        server.app.record_growth();
+        server.app.state().history.age_folders(86_400);
+        scan([32 * MB, 100 * GB + 64 * MB]);
+        assert_eq!(server.growth(), Some(vec![]));
+    }
+
+    #[test]
+    fn a_snapshot_that_keeps_the_moved_data_changes_nothing() {
+        let mut server = Server::new("snapshot");
+        server.scan(0, 100 * GB);
+        server.write(1, 100 * GB);
+        server.write(0, 1 << 20); // the source stays as full as it was
+        server.scan(1, 100 * GB);
+        assert_eq!(server.growth(), Some(vec![]));
+    }
+
+    #[test]
+    fn real_growth_shows_although_the_disks_are_in_use() {
+        let mut server = Server::new("busy");
+        server.write(0, 40 * GB);
+        server.scan(0, 140 * GB);
+        server.write(0, 2 * GB);
+        // disk2 slept since yesterday: its old scan is still right.
+        assert_eq!(server.growth(), Some(vec![40 * GB as i64]));
+    }
+
+    #[test]
+    fn a_disk_that_was_used_since_its_scan_hides_smaller_changes() {
+        let mut server = Server::new("stale");
+        server.write(1, 30 * GB);
+        server.write(0, 40 * GB);
+        server.scan(0, 140 * GB);
+        assert_eq!(server.growth(), Some(vec![]));
+    }
+
+    #[test]
+    fn a_replaced_disk_is_not_a_loss_of_folders() {
+        let server = Server::new("replaced");
+        server.app.state().storage.disks[0].identity = 3;
+        server.scan(0, 0);
+        assert_eq!(server.growth(), None);
+    }
+
+    #[test]
+    fn without_write_counters_nothing_is_claimed() {
+        let mut server = Server::new("uncounted");
+        server.write(0, 40 * GB);
+        server.scan(0, 140 * GB);
+        server.write(0, GB);
+        std::fs::write(server.proc.join("diskstats"), "").unwrap();
+        assert_eq!(server.growth(), None);
+    }
+
+    #[test]
+    fn a_replaced_disk_loses_the_old_folders() {
+        let app = App::new(Config::default(), Roots::default(), History::default());
+        let scan = scan_of(&app, &disk("disk1", 1, 0), GB);
+        app.state().scans.insert("disk1".into(), scan);
+        // The same disk under another kernel name keeps its results.
+        let mut renamed = disk("disk1", 1, 0);
+        renamed.devices = vec!["sdz".into()];
+        for (now, kept) in [
+            (renamed, 1),
+            (disk("disk1", 0, 0), 1),
+            (disk("disk1", 2, 0), 0),
+        ] {
+            app.state().storage.disks = vec![now];
+            app.forget_other_disks();
+            assert_eq!(app.state().scans.len(), kept);
+        }
+    }
 
     #[test]
     fn host_paths_are_classified_from_the_mount_table() {
@@ -478,6 +983,7 @@ mod tests {
                 rotational: true,
                 asleep: true,
                 devices: vec![],
+                identity: 0,
             }],
             ..Storage::default()
         };

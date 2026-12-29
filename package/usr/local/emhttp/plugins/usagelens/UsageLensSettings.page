@@ -1,0 +1,63 @@
+Menu="Utilities"
+Type="xmenu"
+Title="Usage Lens"
+Icon="pie-chart"
+Tag="pie-chart"
+---
+<?php
+$cfg = parse_plugin_cfg('usagelens');
+$hours = [];
+for ($i = 0; $i < 24; $i++) $hours[$i] = sprintf('%02d:00', $i);
+$select = function (string $name, array $options) use ($cfg) {
+    echo "<select name=\"$name\">";
+    foreach ($options as $value => $label) echo mk_option($cfg[$name] ?? '', (string)$value, $label);
+    echo '</select>';
+};
+?>
+<form method="POST" action="/update.php" target="progressFrame">
+<input type="hidden" name="#file" value="usagelens/usagelens.cfg">
+<input type="hidden" name="#command" value="/plugins/usagelens/scripts/rc.usagelens">
+<input type="hidden" name="#arg[1]" value="restart">
+
+Run Usage Lens:
+: <?php $select('SERVICE', ['enable' => 'Yes', 'disable' => 'No']); ?>
+
+Measure folders:
+: <?php $select('SCAN', ['daily' => 'Every day', 'weekly' => 'Every week', 'manual' => 'Only when I press Scan now']); ?>
+
+> Reads folder information only, never file contents. Waits while a parity check or the mover is running.
+
+At this time:
+: <?php $select('SCAN_HOUR', $hours); ?>
+
+> A disk that is asleep at this time is measured later, once something else wakes it.
+
+Wake sleeping disks for this:
+: <?php $select('WAKE_DISKS', ['no' => 'No (recommended)', 'yes' => 'Yes']); ?>
+
+Scan speed:
+: <?php $select('SCAN_SPEED', ['gentle' => 'Gentle: rests most of the time', 'normal' => 'Normal: rests half the time', 'fast' => 'Fast: no rests']); ?>
+
+Index files larger than:
+: <?php $select('MIN_FILE_MB', ['10' => '10 MB', '50' => '50 MB', '100' => '100 MB', '500' => '500 MB', '1000' => '1 GB']); ?>
+
+> Find big files can only find files above this size. Lower values use a little more memory.
+
+Folders to skip:
+: <input type="text" name="EXCLUDE" value="<?=htmlspecialchars($cfg['EXCLUDE'] ?? '')?>" placeholder="system/docker, isos">
+
+> Separate with commas. Start with the share name.
+
+Estimate traffic through user shares:
+: <?php $select('ESTIMATE_SHARES', ['yes' => 'Yes', 'no' => 'No']); ?>
+
+> Needed to see which containers write to /mnt/user. "No" shows only what the kernel measures directly.
+
+Save history to the flash drive:
+: <?php $select('FLUSH_HOURS', ['6' => 'Every 6 hours', '12' => 'Every 12 hours', '24' => 'Once a day']); ?>
+
+> History is kept in memory and also saved when the array stops. After a power cut you lose at most this much.
+
+&nbsp;
+: <input type="submit" value="Apply"> <input type="button" value="Done" onclick="done()">
+</form>

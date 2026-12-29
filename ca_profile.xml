@@ -1,0 +1,7 @@
+<CommunityApplications>
+  <Profile>
+    I run Unraid at home and make tools that help you understand your server without putting your data at risk.
+  </Profile>
+  <Icon>https://raw.githubusercontent.com/sledgemasterrrr/unraid_usage_plugin/main/docs/images/icon.svg</Icon>
+  <WebPage>https://github.com/sledgemasterrrr</WebPage>
+</CommunityApplications>

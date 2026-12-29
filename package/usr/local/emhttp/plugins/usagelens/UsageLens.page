@@ -1,0 +1,12 @@
+Menu="Tasks:65"
+Type="xmenu"
+Title="Usage"
+Tag="pie-chart"
+Code="e939"
+---
+<?php $ulAsset = fn($file) => autov("/plugins/usagelens/$file", true); ?>
+<link rel="stylesheet" href="<?=$ulAsset('usagelens.css')?>">
+<div id="usagelens" class="ul"><p class="ul-muted">Loading…</p></div>
+<script src="<?=$ulAsset('usagelens-lib.js')?>"></script>
+<script src="<?=$ulAsset('usagelens-charts.js')?>"></script>
+<script src="<?=$ulAsset('usagelens.js')?>"></script>

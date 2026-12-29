@@ -1,0 +1,162 @@
+#!/bin/bash
+# Service control for Usage Lens: start | stop | restart | status
+# emhttp waits for this script, so every wait here is bounded.
+
+DAEMON=/usr/local/sbin/usagelensd
+RUN=/var/run/usagelens
+PIDFILE=$RUN/usagelens.pid
+CONFIG=/boot/config/plugins/usagelens
+
+# Everything below stays inside a real folder that belongs to root alone, and only replaces
+# files of the kind we make ourselves.
+private_folder() {
+  mkdir -m 700 "$RUN" 2>/dev/null # fails if it exists, which the checks below judge
+  if [[ -L $RUN || ! -d $RUN || $(stat -c '%u %a' "$RUN") != "0 700" ]]; then
+    echo "$RUN is not a private folder of root. It was left alone; Usage Lens will not start."
+    return 1
+  fi
+}
+
+# Our file for the process number holds one number and a line end, or nothing at all if we were
+# cut off while writing it. Prints the number.
+process_number() {
+  local pid size
+  [[ -f $PIDFILE && ! -L $PIDFILE && $(stat -c '%h' "$PIDFILE") == 1 ]] || return 1
+  size=$(stat -c '%s' "$PIDFILE") && [[ $size -le 12 ]] || return 1
+  [[ $size == 0 ]] && return 0
+  read -r pid <"$PIDFILE" || return 1
+  # Comparing sizes finds anything that follows the first line.
+  [[ $pid =~ ^[1-9][0-9]*$ && $size == $((${#pid} + 1)) ]] || return 1
+  echo "$pid"
+}
+
+# Our own leftovers from an unclean stop. Only call this while holding the lock: without it,
+# they may belong to a daemon that is just starting.
+clean_up() {
+  local sock=$RUN/usagelens.sock
+  if [[ -L $PIDFILE || -e $PIDFILE ]]; then process_number >/dev/null || return 1; fi
+  if [[ -L $sock || ( -e $sock && ! -S $sock ) ]]; then return 1; fi
+  rm -f "$PIDFILE" "$sock"
+}
+
+# Prints "pid start-time", which names one process for good, even if its number is reused.
+running() {
+  local pid stat
+  pid=$(process_number) && [[ -n $pid ]] || return 1
+  stat=$(cat "/proc/$pid/stat" 2>/dev/null) || return 1
+  [[ $stat == "$pid (usagelensd) "[!Z]* ]] || return 1
+  read -ra stat <<<"${stat##*) }"
+  echo "$pid ${stat[19]}"
+}
+
+start() {
+  if grep -q '^SERVICE="disable"' "$CONFIG/usagelens.cfg" 2>/dev/null; then
+    echo "Usage Lens is disabled in its settings."
+    return 0
+  fi
+  if [[ -n $(running) ]]; then
+    echo "Usage Lens is already running."
+    return 0
+  fi
+  if ! grep -q '^fsState="Started"' /var/local/emhttp/var.ini 2>/dev/null; then
+    echo "Usage Lens will start with the array."
+    return 0
+  fi
+  mkdir -p "$CONFIG" || return 1
+  # The file for the process number must exist before there is a process to lose track of.
+  if ! clean_up || ! (set -C; : >"$PIDFILE"); then
+    echo "Something unexpected is in $RUN. It was left alone; Usage Lens will not start."
+    return 1
+  fi
+  cd / || return 1
+  local child
+  setsid "$DAEMON" </dev/null 9<&- > >(exec logger -t usagelens >/dev/null 2>&1 9<&-) 2>&1 &
+  child=$!
+  if ! echo "$child" >"$PIDFILE"; then
+    kill -KILL "$child"
+    echo "Could not write $PIDFILE; Usage Lens was stopped again."
+    return 1
+  fi
+  # Give up the lock only when it is certain whether a daemon exists, or a stop would miss it.
+  local i
+  for ((i = 0; i < 10; i++)); do
+    sleep 0.2
+    if ((i >= 2)) && [[ -n $(running) ]]; then break; fi
+    if ! kill -0 "$child" 2>/dev/null; then break; fi
+  done
+  if [[ -z $(running) ]]; then
+    for ((i = 0; i < 5; i++)); do
+      kill -KILL "$child" 2>/dev/null || break
+      sleep 0.2
+    done
+    if kill -0 "$child" 2>/dev/null; then
+      echo "Usage Lens did not start and could not be ended (process $child)."
+      return 1
+    fi
+    clean_up
+    echo "Usage Lens did not start. See the system log for the reason."
+    return 1
+  fi
+  echo "Usage Lens started."
+}
+
+stop() {
+  local id signal i tries=20 # 4 seconds to save the history
+  id=$(running)
+  if [[ -z $id ]]; then
+    echo "Usage Lens is not running."
+    return 0
+  fi
+  # KILL is safe: it only ever reads, and its history survives an interrupted save.
+  for signal in TERM KILL; do
+    [[ $(running) == "$id" ]] && kill -"$signal" "${id% *}" 2>/dev/null
+    for ((i = 0; i < tries; i++)); do
+      if [[ $(running) != "$id" ]]; then
+        clean_up
+        echo "Usage Lens stopped."
+        return 0
+      fi
+      sleep 0.2
+    done
+    tries=10
+  done
+  echo "Usage Lens could not be stopped (process ${id% *})."
+  return 1
+}
+
+# The lock is stuck, which should never happen. End what runs, but leave the files to the
+# lock's owner and do not claim success, because it may still start something.
+stop_without_lock() {
+  local id i
+  for ((i = 0; i < 10; i++)); do
+    id=$(running) && kill -KILL "${id% *}" 2>/dev/null
+    sleep 0.2
+  done
+  echo "Another start or stop is stuck. Usage Lens was ended, but may start again."
+  return 1
+}
+
+if [[ $1 == status ]]; then
+  if [[ -n $(running) ]]; then echo "running"; exit 0; else echo "stopped"; exit 1; fi
+fi
+# Whoever called us may have files open, even on a disk. Do not pass them on.
+for fd in "/proc/$$/fd/"*; do
+  fd=${fd##*/}
+  if ((fd > 2 && fd != 255)); then eval "exec $fd<&-"; fi # 255 is this script
+done
+private_folder || exit 1
+# One at a time: a stop must never overtake a start. The lock is on the folder itself, so
+# there is no lock file. A restart holds it for about 9 seconds at most, so a stop waits longer than that.
+exec 9<"$RUN"
+patience=3
+[[ $1 == stop ]] && patience=11
+if ! flock -w "$patience" 9; then
+  if [[ $1 == stop ]]; then stop_without_lock; else echo "Another start or stop is still busy."; fi
+  exit 1
+fi
+case "$1" in
+  start) start ;;
+  stop) stop ;;
+  restart) stop && start ;;
+  *) echo "usage: $0 start|stop|restart|status"; exit 1 ;;
+esac
