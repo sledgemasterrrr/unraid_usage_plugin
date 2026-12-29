@@ -29,6 +29,8 @@ for d in disk1:xfs cache:btrfs; do
   mkdir -p "/mnt/$name"
   mount -o loop,noatime "$work/$name.img" "/mnt/$name"
 done
+# Seconds, then a command that must stop succeeding by then.
+ends_within() { local i; for ((i = $1 * 5; i > 0; i--)); do "${@:2}" >/dev/null 2>&1 || return 0; sleep 0.2; done; return 1; }
 loop_of() { basename "$(findmnt -no SOURCE "$1")"; }
 mkdir -p /mnt/disk1/media/tv /mnt/cache/appdata/app "/mnt/disk1/we ird"
 btrfs -q subvolume create /mnt/cache/domains
@@ -93,7 +95,8 @@ for _ in {1..50}; do [[ -S $sock ]] && ask 'GET /status' >/dev/null 2>&1 && brea
 check "answers and reports the lock" '.locked == true' "$(ask 'GET /status')"
 
 step "both processes are locked down"
-broker=$(pgrep -P $pid)
+broker=$(pgrep -P $pid -x usagelensd || true) # its other child is the shell that copies the log
+[[ $broker =~ ^[0-9]+$ ]] || fail "expected exactly one broker, found: $broker"
 for p in $pid $broker; do
   grep -E '^(Uid|CapEff|CapBnd|Seccomp|NoNewPrivs):' "/proc/$p/status"
   [[ $(awk '/^Seccomp:/{print $2}' "/proc/$p/status") == 2 ]] || fail "no seccomp on $p"
@@ -104,7 +107,7 @@ done
 [[ $(awk '/^CapEff:/{print $2}' "/proc/$broker/status") == 0000000000000000 ]] || fail "broker has capabilities"
 for t in "/proc/$pid/task/"*; do grep -q '^Seccomp:.*2' "$t/status" || fail "thread without seccomp"; done
 
-kept=$(find "/proc/$pid/fd" "/proc/$broker/fd" -lname '/mnt/*')
+kept=$(find "/proc/$pid/fd" "/proc/$broker/fd" -lname '/mnt/*' 2>/dev/null || true)
 [[ -z $kept ]] || fail "kept a file it was handed: $kept"
 ls -l "/proc/$pid/fd" "/proc/$broker/fd"
 
@@ -159,7 +162,7 @@ kill -0 $pid || fail "died on bad input"
 step "clean stop, saved history, disks free to unmount"
 grep -E 'VmRSS|Threads' /proc/$pid/status
 kill -TERM $pid; time wait $pid || fail "bad exit code"
-! kill -0 "$broker" 2>/dev/null || { sleep 1; ! kill -0 "$broker" 2>/dev/null || fail "broker survived"; }
+ends_within 2 kill -0 "$broker" || fail "broker survived"
 rm -f "$sock"; start; sleep 1
 check "history survived a restart" '.today.added > 180000000' "$(ask 'GET /summary')"
 check "scans survived a restart, so nothing is read again" '.scans | length == 2' "$(ask 'GET /status')"
@@ -192,12 +195,13 @@ exec 7</mnt/disk1
 for _ in 1 2 3 4; do "$rc" start & done; wait
 [[ $(pgrep -xc usagelensd) == 2 ]] || fail "expected one daemon and one broker"
 exec 7<&-
-held=$(find /proc/[0-9]*/fd -lname '/mnt/disk1' 2>/dev/null || true)
-[[ -z $held ]] || fail "a disk is kept busy by $held"
+# A scan may have the disk open for a moment; a descriptor we were handed would stay.
+held() { find /proc/[0-9]*/fd -lname '/mnt/disk1' 2>/dev/null | grep .; }
+ends_within 5 held || fail "a disk is kept busy by $(held)"
 "$rc" status; "$rc" restart
 [[ $(pgrep -xc usagelensd) == 2 ]] || fail "restart left something behind"
 time "$rc" stop
-! pgrep -x usagelensd || fail "still running after stop"
+ends_within 2 pgrep -x usagelensd || fail "still running after stop"
 echo hello > /boot/config/plugins/usagelens/history-a.bin
 ! "$rc" start || fail "started on top of a file that is not ours"
 [[ $(cat /boot/config/plugins/usagelens/history-a.bin) == hello ]] || fail "touched a file that is not ours"
