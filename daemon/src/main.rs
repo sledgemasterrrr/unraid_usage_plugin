@@ -87,7 +87,7 @@ fn run() -> Result<(), String> {
     let (hangs, notes) = std::sync::mpsc::channel();
     std::thread::scope(|threads| {
         threads.spawn(|| app.guard.write_note(notes));
-        threads.spawn(|| app.guard.watch(hangs));
+        threads.spawn(|| app.guard.watch(hangs, sys::stopping));
         threads.spawn(|| {
             let client = Client::new(probe);
             app.guard

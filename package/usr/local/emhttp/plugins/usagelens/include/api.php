@@ -28,23 +28,24 @@ $line = "$method $route?" . http_build_query($params) . "\n";
 if (strlen($line) > 8000) {
     fail('request too long');
 }
+// All pages of Unraid share the same few PHP processes, so do not keep one waiting for long,
+// however slowly the answer comes.
+$end = hrtime(true) + 5_000_000_000;
 $socket = @stream_socket_client('unix:///var/run/usagelens/usagelens.sock', $errno, $error, 2);
 if ($socket === false) {
     require_once __DIR__ . '/off.php';
     $off = usagelens_off();
     exit(json_encode($off ? ['error' => $off[0], 'off' => true] : ['error' => 'the background service is not running.']));
 }
-// All pages of Unraid share the same few PHP processes, so do not keep one waiting for long,
-// however slowly the answer comes.
-$end = microtime(true) + 5;
+stream_set_timeout($socket, 2);
 fwrite($socket, $line);
 $reply = '';
 while (!feof($socket)) {
-    $left = $end - microtime(true);
+    $left = intdiv($end - hrtime(true), 1000); // microseconds
     if ($left <= 0) {
         fail('the background service took too long to answer.');
     }
-    stream_set_timeout($socket, (int)$left, (int)(fmod($left, 1) * 1e6));
+    stream_set_timeout($socket, intdiv($left, 1_000_000), $left % 1_000_000);
     $reply .= fread($socket, 65536);
 }
 fclose($socket);

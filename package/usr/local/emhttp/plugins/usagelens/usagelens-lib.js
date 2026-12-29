@@ -61,10 +61,24 @@
     for (const [k, v] of Object.entries(params || {})) if (v !== undefined && v !== '' && v !== null) query.set(k, v);
     // Sent as a form field, which every supported Unraid version accepts.
     const options = post ? { method: 'POST', body: new URLSearchParams({ csrf_token: window.csrf_token || '' }) } : {};
-    const reply = await fetch('/plugins/usagelens/include/api.php?' + query, options);
-    const data = await reply.json().catch(() => ({ error: 'The server sent an unreadable answer.' }));
+    // The answer comes within 5 seconds, or the server has other troubles.
+    options.signal = AbortSignal.timeout(20000);
+    const late = e => { if (e.name === 'TimeoutError') throw new Error('The server did not answer in time.'); throw e; };
+    const reply = await fetch('/plugins/usagelens/include/api.php?' + query, options).catch(late);
+    const data = await reply.json().catch(e => e.name === 'TimeoutError' ? late(e) : { error: 'The server sent an unreadable answer.' });
     if (data.error) throw Object.assign(new Error(data.error), { off: data.off === true });
     return data;
+  }
+
+  /* For what a page asks by itself: one thing at a time, whatever takes long or fails. */
+  function oneAtATime() {
+    let busy = false;
+    return async work => {
+      if (busy) return false;
+      busy = true;
+      try { await work(); } finally { busy = false; }
+      return true;
+    };
   }
 
   /* Light or dark is measured, not guessed from a theme name, so custom themes work too. The
@@ -75,5 +89,5 @@
     root.classList.toggle('ul-dark', light);
   }
 
-  window.UsageLens = { h, s, bytes, signed, count, when, ago, api, setOffsets, offsetAt, matchTheme };
+  window.UsageLens = { h, s, bytes, signed, count, when, ago, api, setOffsets, offsetAt, matchTheme, oneAtATime };
 })();

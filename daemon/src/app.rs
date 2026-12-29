@@ -31,6 +31,8 @@ const FINDINGS: Duration = Duration::from_secs(600);
 const INSPECT_LAYER_BYTES: u64 = 200 << 20;
 /// A container that took longer than this is not looked into further, which takes as long again.
 const LONG_MEASURE: Duration = Duration::from_secs(60);
+/// Files in a container's layer to look at before a short rest.
+const LOOKS_AT_ONCE: u32 = 200;
 /// How long a measurement waits for a busy server or Docker before it gives up.
 const PATIENCE: Duration = Duration::from_secs(300);
 /// Below this the clock has not been set yet (servers without a battery-backed clock).
@@ -701,6 +703,7 @@ impl App {
 
     /// Everything, because somebody asked for it: one request at a time, with rests.
     fn measure_docker(&self, client: &mut Client) -> Result<(), Trouble> {
+        self.give_way()?;
         let mut problems = Vec::new();
         match self.known_sizes(client) {
             Err(Trouble::Failed(e)) => problems.push(format!("Sizes of images: {e}.")),
@@ -871,8 +874,17 @@ impl App {
         let paths = docker::parse_changes(&body).map_err(Trouble::Failed)?;
         // Seen through the container's own root, so this works with every storage driver.
         let root = pid.map(|pid| self.roots.proc.join(pid.to_string()).join("root"));
+        let (mut looked_at, mut end) = (0, None);
         let mut size_of = |path: &str| {
             use std::os::unix::fs::MetadataExt;
+            looked_at += 1;
+            if looked_at % LOOKS_AT_ONCE == 0 && end.is_none() {
+                std::thread::sleep(Duration::from_millis(2));
+                end = self.give_way().err();
+            }
+            if end.is_some() {
+                return None;
+            }
             let relative = Path::new(path.trim_start_matches('/'));
             let plain = |c| matches!(c, std::path::Component::Normal(_));
             if !relative.components().all(plain) {
@@ -881,7 +893,8 @@ impl App {
             let meta = std::fs::symlink_metadata(root.as_ref()?.join(relative)).ok()?;
             meta.is_file().then(|| meta.blocks() * 512)
         };
-        Ok(docker::summarize_layer(&paths, &mut size_of))
+        let entries = docker::summarize_layer(&paths, &mut size_of);
+        end.map_or(Ok(entries), Err)
     }
 
     fn refresh_findings(&self) {
@@ -1247,6 +1260,8 @@ mod tests {
         /// What happens while it works on a request.
         meanwhile: fn(&App, &Query),
         set_up: fn(&mut App),
+        /// Files changed in each container.
+        changes: usize,
     }
 
     impl Default for FakeDocker {
@@ -1258,6 +1273,7 @@ mod tests {
                 old: false,
                 meanwhile: |_, _| {},
                 set_up: |_| {},
+                changes: 1,
             }
         }
     }
@@ -1280,7 +1296,10 @@ mod tests {
                 Query::Volumes => {
                     json!({"Volumes": [{"Name": "v", "UsageData": {"Size": 7, "RefCount": 1}}]})
                 }
-                Query::Changes(_) => json!([{"Path": "/download/x", "Kind": 1}]),
+                Query::Changes(_) => {
+                    let one = |i| json!({"Path": format!("/download/{i}"), "Kind": 1});
+                    (0..self.changes).map(one).collect::<Vec<_>>().into()
+                }
             })
         }
 
@@ -1517,6 +1536,43 @@ mod tests {
         *app.brake.lock().unwrap() = None;
         app.docker_round(&mut client, &mut plan, later);
         assert!(asked.lock().unwrap().len() > all + 2);
+    }
+
+    #[test]
+    fn looking_through_a_large_layer_can_be_stopped() {
+        let docker = FakeDocker {
+            count: 1,
+            changes: 100_000,
+            meanwhile: |app, q| {
+                if matches!(q, Query::Changes(_)) {
+                    *app.brake.lock().unwrap() = Some(brake::SLOW_DOCKER);
+                }
+            },
+            set_up: |app| app.patience = Duration::ZERO,
+            ..FakeDocker::default()
+        };
+        let (app, mut client, _) = docker.start();
+        app.request_docker(false);
+        let now = Instant::now();
+        app.docker_round(&mut client, &mut DockerPlan::new(now), now);
+        let state = app.state().docker.clone();
+        assert!(state.measure_error.unwrap().contains("make way"));
+        assert!(
+            state.layers.is_empty(),
+            "half of a layer passes for all of it"
+        );
+        // And with a busy server, a measurement does not even begin.
+        let (app, mut client, asked) = FakeDocker {
+            set_up: |app| {
+                app.patience = Duration::ZERO;
+                *app.brake.get_mut().unwrap() = Some(brake::SLOW_DOCKER);
+            },
+            ..FakeDocker::default()
+        }
+        .start();
+        app.request_docker(false);
+        app.docker_round(&mut client, &mut DockerPlan::new(now), now);
+        assert_eq!(*asked.lock().unwrap(), [Query::Containers]);
     }
 
     #[test]

@@ -226,6 +226,7 @@ for trap in link hardlink folder text numbers blank; do
   [[ $(planted) == "$planted" ]] || fail "changed or removed a planted $trap"
   rm -r /var/run/usagelens
 done
+controllers=$(cat /sys/fs/cgroup/cgroup.subtree_control)
 exec 7</mnt/disk1
 for _ in 1 2 3 4; do "$rc" start & done; wait
 [[ $(pgrep -xc usagelensd) == 3 ]] || fail "expected one daemon and two brokers"
@@ -244,6 +245,7 @@ for p in "${ours[@]}"; do
   grep -Eq '^Max core file size +0 ' "/proc/$p/limits" || fail "$p may leave a core file"
   grep -Eq '^Max address space +1073741824 ' "/proc/$p/limits" || fail "$p has no memory limit of its own"
 done
+[[ $(cat /sys/fs/cgroup/cgroup.subtree_control) == "$controllers" ]] || fail "changed the server's own groups"
 [[ $(printf 'GET /status\n' | timeout 20 socat -t20 - "UNIX-CONNECT:$own" | jq .limited) == true ]] || fail "does not know that it is limited"
 grep -H . $group/{cpu.max,cpu.weight,memory.max,memory.swap.max,memory.oom.group,pids.max,memory.current,pids.current}
 used() { awk '/^usage_usec/{print $2}' $group/cpu.stat; }
@@ -257,6 +259,14 @@ code=0; bash -c "echo \$\$ > $group/cgroup.procs; exec tail /dev/zero" || code=$
 ends_within 5 pgrep -x usagelensd || fail "only a part of Usage Lens was ended"
 [[ $(docker ps -q | sort) == "$others" ]] || fail "something else was ended too"
 "$rc" start
+# A group of that name that others use: hands off, start without limits.
+"$rc" stop; [[ ! -d $group ]] || rmdir $group; mkdir $group
+sleep 300 & other=$!
+echo $other > $group/cgroup.procs; before=$(cat $group/memory.max $group/cpu.max)
+"$rc" start || fail "does not start when the group is taken"
+[[ $(cat $group/cgroup.procs) == "$other" && $(cat $group/memory.max $group/cpu.max) == "$before" ]] || fail "touched a group of others"
+[[ $(printf 'GET /status\n' | timeout 20 socat -t20 - "UNIX-CONNECT:$own" | jq .limited) == false ]] || fail "claims limits it does not have"
+kill $other; wait $other || true
 # A kernel without these control groups: it starts all the same.
 "$rc" stop; mkdir "$work/noctl"; mount --bind "$work/noctl" /sys/fs/cgroup
 "$rc" start || fail "does not start without control groups"

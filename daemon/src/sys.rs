@@ -104,14 +104,15 @@ pub fn lowest_priority() {}
 
 /// Whether the kernel limits our memory and processor time, as the service script arranged.
 pub fn is_limited(roots: &Roots) -> bool {
-    let has_limit = |file: &str| {
+    // What the page says, and what rc.usagelens sets.
+    let is = |file: &str, limit: &str| {
         let path = roots.sys.join("fs/cgroup/usagelens").join(file);
-        std::fs::read_to_string(path).is_ok_and(|s| s.starts_with(|c: char| c.is_ascii_digit()))
+        std::fs::read_to_string(path).is_ok_and(|s| s.trim_end() == limit)
     };
     let group = std::fs::read_to_string(roots.proc.join("self/cgroup"));
     group.is_ok_and(|g| g.lines().any(|l| l == "0::/usagelens"))
-        && has_limit("memory.max")
-        && has_limit("cpu.max")
+        && is("memory.max", "536870912")
+        && is("cpu.max", "50000 100000")
 }
 
 /// Close every descriptor we were started with except the standard three, and point those at
@@ -194,6 +195,7 @@ mod tests {
             ("0::/usagelens\n", "536870912\n", "50000 100000\n", true),
             ("0::/\n", "536870912\n", "50000 100000\n", false),
             ("0::/usagelens\n", "max\n", "50000 100000\n", false),
+            ("0::/usagelens\n", "8589934592\n", "50000 100000\n", false),
             ("0::/usagelens\n", "536870912\n", "max 100000\n", false),
         ] {
             std::fs::write(roots.proc.join("self/cgroup"), ours).unwrap();

@@ -54,12 +54,19 @@ running() {
 # Limits that the kernel enforces, whatever goes wrong inside. They cover the memory that the kernel
 # needs for our folder scans too. If we take too much, the kernel ends us and nobody else.
 limit() {
-  local root=${GROUP%/*} controller
-  [[ -f $root/cgroup.controllers ]] || return 1 # started with the old control groups
-  for controller in cpu memory pids; do # Docker does the same when it starts its first container
-    grep -qw "$controller" "$root/cgroup.subtree_control" || echo "+$controller" >"$root/cgroup.subtree_control"
+  local on i
+  # Docker switches these on with its first container. We do not, because that changes how the
+  # kernel divides the processor between everything else on the server.
+  on=" $(cat "${GROUP%/*}/cgroup.subtree_control") " || return 1
+  [[ $on == *" cpu "* && $on == *" memory "* && $on == *" pids "* ]] || return 1
+  # Always a new group: one that exists could hold programs of others, and limits could end them.
+  # rmdir only removes a group without any, which is what our last run leaves behind.
+  for ((i = 0; i < 10; i++)); do
+    if [[ -e $GROUP ]]; then rmdir "$GROUP"; fi
+    mkdir "$GROUP" && break
+    sleep 0.1
   done
-  mkdir -p "$GROUP" || return 1
+  ((i < 10)) || return 1
   echo "50000 100000" >"$GROUP/cpu.max" && # half of one core
     echo 10 >"$GROUP/cpu.weight" && # and little of that while others need it; 100 is normal
     echo 24 >"$GROUP/pids.max" &&
@@ -72,7 +79,7 @@ limit() {
 # Becomes the daemon. Whatever is set here holds for its brokers too.
 launch() {
   # Unraid removes empty groups, perhaps ours just before we enter it.
-  limit "$BASHPID" 2>/dev/null || limit "$BASHPID" || echo "running without a control group"
+  limit "$BASHPID" 2>/dev/null || limit "$BASHPID" || echo "running without the limits of a control group"
   ulimit -c 0
   ulimit -v 1048576 # 1 GB of address space for each process, also without control groups
   renice -n 10 -p "$BASHPID" >/dev/null

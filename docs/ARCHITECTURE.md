@@ -55,11 +55,12 @@ before disks unmount, so an open directory can never block an array stop. SIGKIL
 
 Limits from outside: before the service script becomes the daemon, it enters a control group of its own,
 `/sys/fs/cgroup/usagelens`: half a core, 512 MB (including the kernel's caches for our folder walks), 24
-threads. If memory runs out there, the kernel ends the whole group and nothing else. For that the script
-switches on the cpu, memory and pids controllers for groups, as Docker does when it starts a container; no
-other group's settings change. It also lowers its priority, makes itself the first victim when the server
+threads. If memory runs out there, the kernel ends the whole group and nothing else. The
+script never switches on a controller for that, because it would change how the kernel divides the
+processor between all other groups. Docker does so with its first container, and `event/started` waits up to 5 s
+for that. The group is always a new one: limits on a group that exists could end programs of others. The script also lowers its priority, makes itself the first victim when the server
 runs out of memory, and limits the address space of each process, which works without control groups too.
-The page claims the limits only if the daemon finds itself in that group. None of this limits Docker.
+The page claims the limits only if the daemon finds itself in that group with these values. None of this limits Docker.
 
 Brake (`brake.rs`): folder scans and container measurements pause while Docker takes 3 s to answer (asked
 every 15 s), more than 1.5 processes per processor want to run, or less than 512 MB of memory is free. A scan

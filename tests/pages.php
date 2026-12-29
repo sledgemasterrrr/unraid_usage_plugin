@@ -96,7 +96,7 @@ foreach (['whole' => '{"now": 1}', 'silent' => '', 'drops' => 'x'] as $kind => $
     $took = microtime(true) - $began;
     proc_close($process);
     unlink("$dir/usagelens.sock");
-    check($took < 8, "$kind: waited $took s");
+    check($took < 6.5, "$kind: waited $took s");
     check($kind === 'whole' ? $answer === ['now' => 1] : str_contains($answer['error'], 'too long'), "$kind: wrong answer " . json_encode($answer));
 }
 // While it is measuring, the note says 4 as well.

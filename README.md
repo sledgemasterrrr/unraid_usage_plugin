@@ -80,13 +80,13 @@ Totals start counting when you install it. There is no history from before that.
 - **It tests its own lock.** If the test fails, it does not start.
 - **Docker is kept apart.** A separate process talks to Docker. It cannot open files, and its small, reviewed code knows only six fixed read requests. The kernel cannot check that last part, because it does not understand Docker requests.
 - **It writes only its own files:** two small history files, a note that says whether it may start, and the last scan results, which it keeps in RAM.
-- **It cannot take over the server.** The kernel limits it to half a processor core and 512 MB of memory, whatever goes wrong inside it. If the server ever runs out of memory, Usage Lens is ended first.
+- **It cannot take over the server.** The kernel limits it to half a processor core and 512 MB of memory, whatever goes wrong inside it. That needs a setting Docker switches on with its first container; the page says whether the limit is in force. If the server runs out of memory, Usage Lens is first in line to be ended.
 - **It gives way.** Scans and container measurements pause while Docker answers slowly, the processor or memory is short, or something else is using the same hard disk.
 - **It gives up before it gets in the way.** If Docker, the server or Usage Lens itself does not respond for 90 seconds, it ends, says why on its page, and stays off, also after a reboot or an update. Choose **Yes** under **Settings > Usage Lens** to start it again. It cannot tell who caused the problem, only that there is one. A request Docker is already working on may still take a while to finish.
 
 - **It does not come back after a crash.** If the server goes down while Usage Lens is scanning or measuring, it stays off until you choose **Yes** again. A power cut at such a moment looks the same.
 
-Two limits to know. Like every Unraid plugin, its install and service scripts run as root; they touch only Usage Lens files, and ask the kernel for the limits above. And those limits hold for Usage Lens, not for Docker: when you press **Measure containers**, the work is done by Docker itself. Usage Lens can only ask for one container at a time and stop asking.
+Two limits to know. Like every Unraid plugin, its install and service scripts run as root; they touch only Usage Lens files, and give Usage Lens the limits above. And those limits hold for Usage Lens, not for Docker: when you press **Measure containers**, the work is done by Docker itself. Usage Lens can only ask for one container at a time and stop asking.
 
 ## How it spares your disks
 

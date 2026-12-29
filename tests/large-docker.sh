@@ -43,7 +43,7 @@ expected=$([[ $storage == btrfs ]] && echo btrfs || echo overlayfs)
 [[ $(docker info -f '{{.Driver}}') == "$expected" ]] || fail "Docker does not use $expected"
 docker pull -q python:3.13
 seq $count | xargs -P 4 -I{} docker run -d --name c{} python:3.13 sleep infinity >/dev/null
-docker exec c5 sh -c 'mkdir /download && head -c 260M /dev/urandom > /download/big.bin'
+docker exec c5 sh -c 'mkdir /download && head -c 260M /dev/urandom > /download/big.bin; mkdir -p /srv/a_folder_with_a_long_name && cd /srv/a_folder_with_a_long_name && seq 1 150000 | xargs touch'
 [[ $(docker ps -q | wc -l) == "$count" ]] || fail "not all containers run"
 dockerd=$(pidof dockerd)
 
@@ -59,7 +59,10 @@ empty_caches() { sync; echo 3 > /proc/sys/vm/drop_caches; sleep 3; }
 empty_caches; probe 60; alone=$load
 echo "without Usage Lens: Docker uses $alone/1000 of a core, slowest answer $worst ms"
 empty_caches
-"$bin" --data "$work/data" --socket "$sock" --emhttp "$work/emhttp" 2>"$work/log" & pid=$!
+# The same limits as rc.usagelens sets, so that this also shows that they are enough.
+group=/sys/fs/cgroup/usagelens; mkdir $group
+echo "50000 100000" > $group/cpu.max; echo 536870912 > $group/memory.max; echo 24 > $group/pids.max; echo 1 > $group/memory.oom.group; echo 10 > $group/cpu.weight
+bash -c "echo \$\$ > $group/cgroup.procs; ulimit -v 1048576; exec \"\$@\"" - "$bin" --data "$work/data" --socket "$sock" --emhttp "$work/emhttp" 2>"$work/log" & pid=$!
 for seconds in 60 690; do # sizes are due after 600 s
   own=$(ticks $pid); probe $seconds
   echo "$seconds s with Usage Lens: Docker uses $load/1000 of a core, slowest answer $worst ms; Usage Lens itself $((($(ticks $pid) - own) * 10 / seconds))/1000"
@@ -100,6 +103,8 @@ ask 'POST /docker?start=1' >/dev/null
 for ((i = 0; i < 1200; i++)); do is '.job == "idle" and .measured > 0' && break; sleep 1; done
 is '.job == "idle" and .measured > 0 and .measure_error == null and ([.containers[] | select(.layer_bytes == null)] == [])' || { ask 'GET /docker' | jq '{measuring, measure_error, offline}'; fail "did not finish"; }
 echo "all $count containers measured in $i s"
+grep -H . $group/{memory.peak,pids.peak,memory.events,cpu.stat} 2>/dev/null | grep -E 'peak|oom|max|throttled' || true
+grep -qx "oom_kill 0" $group/memory.events || fail "too large for its memory limit"
 is '[.containers[] | select(.name == "c5") | .layer_bytes > 260000000] == [true]' || fail "missed the large container"
 is '[.layers[][] | select(.path == "/download" and .bytes > 260000000)] | length == 1' || fail "did not say where the data is"
 is '.usage.volumes != null' || fail "no volume sizes"

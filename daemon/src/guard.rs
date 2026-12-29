@@ -198,9 +198,9 @@ impl Guard {
     }
 
     /// Returns only when we are asked to stop. Otherwise it ends the program.
-    pub fn watch(&self, writer: Sender<Hang>) {
+    pub fn watch(&self, writer: Sender<Hang>, stopping: fn() -> bool) {
         let mut checked = Instant::now();
-        while !sys::stopping() {
+        while !stopping() {
             std::thread::sleep(Duration::from_secs(1));
             let now = Instant::now();
             let signs = *self.signs();
@@ -215,6 +215,8 @@ impl Guard {
             }
             checked = now;
         }
+        // Here too, because the main loop may be held up for longer than we are given to stop.
+        self.end_of_work();
     }
 
     /// A thread of its own, because the flash drive may hang as well. It exists from the start,
@@ -414,7 +416,7 @@ mod tests {
         assert!(is_on());
         // A wished end in the middle of it.
         let scan = guard.heavy_work().unwrap();
-        guard.end_of_work();
+        guard.watch(std::sync::mpsc::channel().0, || true);
         assert!(is_on());
         let late = guard.heavy_work().unwrap();
         assert!(is_on());

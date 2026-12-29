@@ -55,7 +55,9 @@
       h('div', { class: 'ul-row ul-spread' },
         h('div', { class: 'ul-row' },
           h('span', { class: 'ul-tag ul-readonly', 'data-icon': '✓', title: 'The Linux kernel blocks this program from writing, renaming or deleting files. It checks this every time it starts.' }, 'Read-only, enforced by the kernel'),
-          status.limited && h('span', { class: 'ul-tag ul-readonly', 'data-icon': '✓', title: 'The Linux kernel does not let this program use more than this, whatever goes wrong inside it.' }, 'At most half a core and 512 MB')),
+          status.limited
+            ? h('span', { class: 'ul-tag ul-readonly', 'data-icon': '✓', title: 'The Linux kernel does not let this program use more than this, whatever goes wrong inside it.' }, 'At most half a core and 512 MB')
+            : h('span', { class: 'ul-tag ul-warning', 'data-icon': '!', title: 'Linux can limit how much this program uses, but only once Docker has started a container. If one is running now, press Apply in the settings of Usage Lens. Without that limit it still has low priority and at most 1 GB of address space per process.' }, 'Not limited by the kernel')),
         h('div', { class: 'ul-row' }, h('span', { class: 'ul-muted ul-small' }, scanText), scanNow)),
       status.storage_error ? note('Unraid state could not be read: ', status.storage_error) : '',
       h('div', { class: 'ul-row ul-tabs', role: 'tablist' }, TABS.map(([id, name]) =>
@@ -217,6 +219,7 @@
       f.fix.length > 0 && h('div', {}, h('b', {}, 'How to fix it'), h('ol', {}, f.fix.map(e => h('li', {}, e)))),
       f.commands.map(c => h('div', {}, h('div', { class: 'ul-row ul-small', style: { marginBottom: '4px' } }, tag(c.risk, RISK[c.risk]), h('span', {}, c.what)), h('div', { class: 'ul-cmd' }, h('code', {}, c.text), copyButton(c.text)))));
   }
+  const alone = oneAtATime();
   let dockerTimer = 0, lastDocker = null;
   async function askDocker(params) {
     try {
@@ -228,9 +231,9 @@
   }
   const HEAVY = 'To measure a container, Docker looks through its files. If Docker keeps its data on btrfs or ZFS, it even compares all of them with the image. Usage Lens does one container at a time and rests in between, but Docker and the server can still be slow meanwhile. With many containers this can take an hour or more. You can stop at any time.\n\nMeasure now?';
   function waitForDocker(delay) {
-    dockerTimer = setTimeout(() => {
+    dockerTimer = setTimeout(async () => {
       if (state.tab !== 'docker') return;
-      if (document.hidden || !status) waitForDocker(delay); else refresh();
+      if (document.hidden || !status || !await alone(refresh)) waitForDocker(delay);
     }, delay);
   }
   async function docker() {
@@ -289,16 +292,15 @@
   const busy = () => document.hidden || root.contains(document.activeElement) && document.activeElement.matches('input, select, [tabindex]');
   async function start() {
     if (await poll()) await refresh();
-    let ticks = 0, asking = false, quiet = 0;
-    setInterval(async () => {
-      // One question at a time, and fewer while there is no answer: the server may be in trouble.
-      if (document.hidden || asking || quiet-- > 0) return;
-      asking = true;
-      const before = status, ok = await poll();
-      asking = false;
-      quiet = ok ? 0 : 2;
-      // Searching and reading are not interrupted by background updates.
-      if (ok && (!before || (++ticks % 6 === 0 && !busy() && ['overview', 'containers'].includes(state.tab)))) refresh();
+    let ticks = 0, quiet = 0;
+    setInterval(() => {
+      if (document.hidden || quiet-- > 0) return;
+      alone(async () => {
+        const before = status, ok = await poll();
+        quiet = ok ? 0 : 2; // ask less often while there is no answer: the server may be in trouble
+        // Searching and reading are not interrupted by background updates.
+        if (ok && (!before || (++ticks % 6 === 0 && !busy() && ['overview', 'containers'].includes(state.tab)))) await refresh();
+      });
     }, 10000);
   }
   start();

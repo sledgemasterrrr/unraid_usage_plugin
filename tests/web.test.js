@@ -18,7 +18,7 @@ class Node {
 function load(fetch) {
   const window = { csrf_token: 'secret' };
   const document = { createElement: t => new Node(t), createElementNS: (_, t) => new Node(t) };
-  vm.runInNewContext(source, { window, document, Node, URLSearchParams, fetch });
+  vm.runInNewContext(source, { window, document, Node, URLSearchParams, fetch, AbortSignal });
   return window.UsageLens;
 }
 const answers = body => async () => ({ json: async () => body });
@@ -76,7 +76,7 @@ test('only a POST carries the token, and it is not in the address', async () => 
   await api('/scan', {}, true);
   const [[get, getOptions], [post, postOptions]] = calls;
   assert.equal(get, '/plugins/usagelens/include/api.php?r=%2Ffiles&min=10&sort=a%26b%3Dc');
-  assert.equal(Object.keys(getOptions).length, 0, 'a GET sends nothing besides the address');
+  assert.deepEqual(Object.keys(getOptions), ['signal'], 'a GET sends nothing besides the address');
   assert.ok(!post.includes('secret'));
   assert.equal(postOptions.method, 'POST');
   assert.equal(postOptions.body.get('csrf_token'), 'secret');
@@ -86,4 +86,22 @@ test('errors from the server and unreadable answers are reported', async () => {
   await assert.rejects(load(answers({ error: 'Not running.' })).api('/status'), /Not running/);
   await assert.rejects(load(answers({ error: 'Switched off.', off: true })).api('/status'), e => e.off === true);
   await assert.rejects(load(async () => ({ json: async () => { throw new Error('x'); } })).api('/status'), /unreadable/);
+});
+
+test('what a page asks by itself never overlaps, and a failure does not end it', async () => {
+  const alone = load().oneAtATime();
+  let finish, runs = 0;
+  const first = alone(() => new Promise(done => { runs++; finish = done; }));
+  assert.equal(await alone(() => { runs++; }), false);
+  finish();
+  assert.equal(await first, true);
+  await assert.rejects(alone(async () => { throw new Error('x'); }));
+  assert.equal(await alone(() => { runs++; }), true);
+  assert.equal(runs, 2);
+});
+
+test('an answer that never comes is given up', async () => {
+  const late = Object.assign(new Error('x'), { name: 'TimeoutError' });
+  await assert.rejects(load(async () => { throw late; }).api('/status'), /in time/);
+  await assert.rejects(load(async () => ({ json: async () => { throw late; } })).api('/status'), /in time/);
 });

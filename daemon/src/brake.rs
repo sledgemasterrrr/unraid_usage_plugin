@@ -3,6 +3,7 @@
 
 use crate::model::{Disk, Roots};
 use crate::telemetry;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -50,7 +51,7 @@ pub struct DiskUse<'a> {
     roots: &'a Roots,
     devices: &'a [String],
     looked: Instant,
-    bytes: Option<u64>,
+    bytes: BTreeMap<String, u64>,
     by_others: bool,
 }
 
@@ -71,9 +72,9 @@ impl<'a> DiskUse<'a> {
         let passed = now.saturating_duration_since(self.looked);
         if !self.devices.is_empty() && passed >= LOOK {
             let bytes = telemetry::traffic(self.roots, self.devices);
-            let moved = bytes
-                .zip(self.bytes)
-                .map(|(now, old)| now.saturating_sub(old));
+            // The busiest one, because they may be layers of one disk, which count the same bytes.
+            let moved = |(d, now): (&String, &u64)| Some(now.saturating_sub(*self.bytes.get(d)?));
+            let moved = bytes.iter().filter_map(moved).max();
             self.by_others =
                 moved.is_some_and(|b| b as f64 / passed.as_secs_f64() > OTHERS_BYTES as f64);
             self.bytes = bytes;
@@ -126,11 +127,11 @@ mod tests {
             proc: proc("disk"),
             ..Roots::default()
         };
-        // Both layers of an array disk count the same bytes.
+        // One of its devices was used far more before, but not now.
         let moved = |megabytes: u64| {
-            let sectors = megabytes * 1_000_000 / 512;
-            let line = |name| format!("9 1 {name} 1 0 {sectors} 0 1 0 100 0 0 0 0\n");
-            std::fs::write(roots.proc.join("diskstats"), line("md1p1") + &line("sdb")).unwrap();
+            let line = |name, sectors| format!("9 1 {name} 1 0 {sectors} 0 1 0 100 0 0 0 0\n");
+            let text = line("sdc", 1 << 40) + &line("sdb", megabytes * 1_000_000 / 512);
+            std::fs::write(roots.proc.join("diskstats"), text).unwrap();
         };
         let mut disk = Disk {
             name: "disk1".into(),
@@ -141,7 +142,7 @@ mod tests {
             free: 0,
             rotational: true,
             asleep: false,
-            devices: vec!["md1p1".into(), "sdb".into()],
+            devices: vec!["sdc".into(), "sdb".into()],
             identity: 0,
         };
         let start = Instant::now();
