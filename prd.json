@@ -251,6 +251,22 @@
       "priority": 16,
       "passes": false,
       "notes": "Needs a person with an Unraid server. No agent may mark this as passed."
+    },
+    {
+      "id": "US-017",
+      "title": "Ready for Community Applications",
+      "description": "As a user, I want to install Usage Lens from the Apps tab in Unraid.",
+      "acceptanceCriteria": [
+        "ca_profile.xml, plugins/usagelens.xml, an icon and LICENSE are in the repository and follow github.com/unraid/unraid-community-apps-starter",
+        "./check.sh compares the store entry with the .plg",
+        "US-011 has passed first: Unraid reviews every plugin by hand",
+        "Validate and Scan at ca.unraid.net/submit/new report no problem",
+        "./check.sh passes",
+        "CI is green on the commit"
+      ],
+      "priority": 17,
+      "passes": false,
+      "notes": "Submitting needs the owner's account, two-factor login on GitHub, and a support link (a forum topic is usual)."
     }
   ]
 }

@@ -56,6 +56,25 @@ forbidden() {
   unsafe=$(grep -rlE 'allow\(unsafe_code\)' daemon/src | sort | tr '\n' ' ')
   if [[ $unsafe != "daemon/src/sandbox.rs daemon/src/sys.rs " ]]; then echo "unsafe code in: $unsafe"; exit 1; fi
 }
+store_files() { # what Community Applications reads
+  need python3
+  python3 - <<'PY'
+import os
+import re
+import xml.etree.ElementTree as xml
+app, profile = xml.parse("plugins/usagelens.xml").getroot(), xml.parse("ca_profile.xml").getroot()
+manifest = open("usagelens.plg.in").read()
+for name, value in re.findall(r'<!ENTITY (\w+)\s+"([^"]*)">', manifest)[::-1]:
+    manifest = manifest.replace(f"&{name};", value)
+plugin = xml.fromstring(manifest[manifest.index("<PLUGIN"):])
+assert app.findtext("PluginURL") == plugin.get("pluginURL"), "PluginURL differs from the .plg"
+assert plugin.get("support"), "the .plg has no support link"
+assert profile.findtext("Profile").strip() and app.findtext("Overview").strip()
+raw = "https://raw.githubusercontent.com/sledgemasterrrr/unraid_usage_plugin/main/"
+for link in [e.text for e in [*app.iter(), *profile.iter()] if (e.text or "").startswith(raw)]:
+    assert os.path.exists(link.removeprefix(raw)), link + " does not exist"
+PY
+}
 stories() {
   need python3
   python3 - <<'PY'
@@ -77,6 +96,7 @@ run shell shell
 run javascript javascript
 run php php_pages
 run forbidden forbidden
+run store-files store_files
 run stories stories
 
 failed=0

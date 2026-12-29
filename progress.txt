@@ -61,3 +61,9 @@ Started: 2026-12-28
   - Not followed from the review: special handling of space totals for a disk without id. Unraid drops the id only while
     parity stands in for the disk, and exchanging a disk needs an array stop, which also stops the daemon.
 ---
+## 2026-12-28 - US-017 (prepared, not submitted)
+- Added ca_profile.xml, plugins/usagelens.xml and an icon for Community Applications, and a check that they match the .plg.
+- **Learnings for future iterations:**
+  - Rules and tags: https://ca.unraid.net/submit/help and github.com/unraid/unraid-community-apps-starter.
+  - PluginURL must equal pluginURL in the .plg exactly. Pictures must be on GitHub's raw host. A licence file is required.
+---
