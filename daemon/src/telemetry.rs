@@ -516,18 +516,16 @@ fn evidence(proc: &Path, live: &Processes) -> Evidence {
     let mut budget = FD_LIMIT;
     let mut found = Evidence::default();
     // Processes of one container nearly always see the same mounts.
-    let mut known: Option<(PathBuf, HashSet<String>)> = None;
+    let mut known: HashMap<PathBuf, HashSet<String>> = HashMap::new();
     for id in live.keys() {
         if budget == 0 || found.write {
             break;
         }
         let path = proc.join(id.pid.to_string());
-        let space = fs::read_link(path.join("ns/mnt")).ok();
-        if space.is_none() || known.as_ref().map(|k| &k.0) != space.as_ref() {
-            let mounts = shfs_mounts(&text(path.join("mountinfo")));
-            known = Some((space.unwrap_or_default(), mounts));
-        }
-        let Some((_, mounts)) = &known else { continue };
+        let space = fs::read_link(path.join("ns/mnt")).unwrap_or_else(|_| path.clone());
+        let mounts = known
+            .entry(space)
+            .or_insert_with(|| shfs_mounts(&text(path.join("mountinfo"))));
         if mounts.is_empty() {
             continue;
         }

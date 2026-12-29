@@ -305,6 +305,8 @@ pub fn parse_info(body: &[u8]) -> Result<ImageSizes, String> {
 /// Why something could not be measured.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Trouble {
+    /// Somebody pressed Stop, so Docker was not asked.
+    Stopped,
     /// The container was removed meanwhile.
     Gone,
     /// Docker answered, but not with a result.

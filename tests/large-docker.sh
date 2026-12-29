@@ -74,16 +74,19 @@ is '(.logs | length) > 0' || fail "the first sizes were not due yet, so this tes
 [[ $(ask 'GET /status' | jq '.scans.disk1.files') -gt 10000 ]] || fail "the disk was not scanned, so this tested nothing"
 
 echo "=== measuring on request: Docker keeps answering, the culprit is found, and it can be stopped"
-ask 'POST /docker' >/dev/null
-probe 20
+ask 'POST /docker?start=1' >/dev/null
+probe 10
 echo "while measuring, the slowest answer took $worst ms, Docker used $load/1000 of a core; $(ask 'GET /docker' | jq -c '[.measured, .measuring]')"
 is '.measuring[0] > 0 or .measured > 0' || fail "does not measure"
 ((worst <= 5000)) || fail "Docker answered slowly while measuring"
-ask 'POST /docker?stop=1' >/dev/null
-for ((i = 0; i < 60; i++)); do is '.job == "idle"' && break; sleep 1; done
-is '.job == "idle" and .measuring == null and ([.containers[] | select(.layer_bytes != null)] | length) > 0' || fail "did not stop, or lost what it knew"
-echo "stopped after $i s"
-ask 'POST /docker' >/dev/null
+if [[ $storage == btrfs ]]; then # with containerd it may be done already
+  is '.job == "running"' || fail "nothing left to stop, so this would test nothing"
+  ask 'POST /docker?stop=1' >/dev/null
+  for ((i = 0; i < 60; i++)); do is '.job == "idle"' && break; sleep 1; done
+  is '.job == "idle" and .measured == 0 and ([.containers[] | select(.layer_bytes != null)] | length | . > 0 and . < 79)' || fail "did not stop, or lost what it knew"
+  echo "stopped after $i s"
+fi
+ask 'POST /docker?start=1' >/dev/null
 for ((i = 0; i < 1200; i++)); do is '.job == "idle" and .measured > 0' && break; sleep 1; done
 is '.job == "idle" and .measured > 0 and .measure_error == null and ([.containers[] | select(.layer_bytes == null)] == [])' || { ask 'GET /docker' | jq '{measuring, measure_error, offline}'; fail "did not finish"; }
 echo "all $count containers measured in $i s"

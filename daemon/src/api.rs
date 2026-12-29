@@ -152,7 +152,12 @@ pub fn handle(app: &App, request: &str) -> Result<Value, String> {
             Ok(json!({ "ok": true }))
         }
         ("POST", "/docker") => {
-            app.request_docker(p.text("stop") == Some("1"));
+            // A page from before an update sends neither, and has not warned anybody.
+            match (p.text("start"), p.text("stop")) {
+                (Some("1"), None) => app.request_docker(false),
+                (None, Some("1")) => app.request_docker(true),
+                _ => return Err("Usage Lens was updated. Please reload this page.".into()),
+            }
             Ok(json!({ "ok": true }))
         }
         _ => Err("unknown request".into()),

@@ -227,6 +227,7 @@
   async function docker() {
     const d = await api('/docker');
     clearTimeout(dockerTimer);
+    if (!d.job) return [note('Usage Lens is being updated. Please reload this page in a minute.')]; // still the old service
     if (d.job !== 'idle') waitForDocker(d.job === 'running' ? 10000 : 3000);
     const known = d.containers.filter(c => c.layer_bytes !== null), missing = d.containers.length - known.length;
     const u = d.usage || {}, sum = (list, f) => list.reduce((n, x) => n + (f(x) || 0), 0), logs = Object.values(d.logs).reduce((a, b) => a + b, 0);
@@ -234,7 +235,7 @@
     const max = largest(parts.map(p => p[1]));
     return [
       h('div', { class: 'ul-row ul-spread' }, h('span', { class: 'ul-muted' }, d.job === 'stopping' ? 'Stopping after this container…' : d.measuring ? `Measuring containers: ${d.measuring[0]} of ${d.measuring[1]} done` : d.job !== 'idle' ? 'Measuring starts…' : d.measured ? `Containers measured ${ago(d.measured, status.now)}` : 'Containers not measured yet'),
-        d.job !== 'idle' ? h('button', { type: 'button', disabled: d.job === 'stopping', onclick: () => askDocker({ stop: 1 }) }, 'Stop') : h('button', { type: 'button', disabled: !!d.offline, onclick: () => confirm(HEAVY) && askDocker({}) }, 'Measure containers')),
+        d.job !== 'idle' ? h('button', { type: 'button', disabled: d.job === 'stopping', onclick: () => askDocker({ stop: 1 }) }, 'Stop') : h('button', { type: 'button', disabled: !!d.offline, onclick: () => confirm(HEAVY) && askDocker({ start: 1 }) }, 'Measure containers')),
       d.offline && note(d.offline),
       !known.length && d.job === 'idle' && !d.offline && note('Containers are measured only when you ask, because that is hard work for Docker. The Containers tab already shows which ones write the most to docker.img.'),
       d.measure_error && note('Not everything could be measured. ', d.measure_error),

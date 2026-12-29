@@ -131,7 +131,8 @@ check "threshold works" '.count == 1' "$(ask 'GET /files?min=10000000000')"
 check "folder sizes" '.entries[] | select(.name == "media") | .bytes >= 314572800' "$(ask 'GET /tree?path=')"
 
 step "docker checks"
-ask 'POST /docker' >/dev/null
+[[ $(ask 'POST /docker') == *reload* && $(ask 'GET /docker' | jq -r .job) == idle ]] || fail "a page from before an update can start measuring"
+ask 'POST /docker?start=1' >/dev/null
 wait_for 120 "sizes measured" 'GET /docker' '.measured > 0 and .job == "idle" and .measure_error == null'
 docker_reply=$(ask 'GET /docker')
 check "lists every container" '[.containers[].name] | contains(["good","lost","ram"])' "$docker_reply"

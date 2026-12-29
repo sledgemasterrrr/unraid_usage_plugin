@@ -99,5 +99,7 @@ Started: 2026-12-28
 - **Learnings for future iterations:**
   - "Read-only" does not mean harmless. Ask what a request makes *others* do, and test with a server of realistic size.
   - A failed command inside $(...) in a test helper can look like a very fast answer. Make every probe prove that it worked.
+  - During an update, an old page meets a new service and the other way round. Requests that start something need a parameter the old side does not send.
+  - Rests and limits must also apply after a failure: a failed comparison is as much work as a good one.
   - Docker ignores parameters it does not know. Put the API version in the path when a parameter keeps a request cheap.
 ---
