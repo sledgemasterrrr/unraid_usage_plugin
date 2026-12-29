@@ -71,6 +71,14 @@ pub fn written(roots: &Roots, devices: &[String]) -> BTreeMap<String, u64> {
     devices.iter().filter_map(bytes).collect()
 }
 
+/// Bytes read and written so far by the busiest of these devices. They may be layers of one disk,
+/// which count the same bytes again.
+pub fn traffic(roots: &Roots, devices: &[String]) -> Option<u64> {
+    let (_, sectors) = diskstats(&text(roots.proc.join("diskstats")));
+    let of = |d| sectors.get(d).map(|io| io.read.saturating_add(io.write));
+    Some(devices.iter().filter_map(of).max()?.saturating_mul(512))
+}
+
 fn io_stat(data: &str) -> Counters {
     data.lines()
         .filter_map(|line| {

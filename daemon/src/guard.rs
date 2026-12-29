@@ -15,6 +15,8 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+/// An answer that takes this long means that Docker has enough to do.
+const SLOW: Duration = Duration::from_secs(3);
 const LIMIT: Duration = Duration::from_secs(90);
 /// Seconds between questions to Docker.
 pub const PROBE: u64 = 15;
@@ -46,9 +48,16 @@ struct Signs {
     known: Option<(DockerId, Instant)>,
     /// Since when we cannot ask Docker any more. Without that, nobody would notice a hang.
     blind: Option<Instant>,
+    /// How long Docker took for its last answer.
+    took: Duration,
 }
 
 impl Signs {
+    fn docker_is_slow(&self, now: Instant) -> bool {
+        let waiting = self.asked.map(|a| now.saturating_duration_since(a.1));
+        self.took.max(waiting.unwrap_or_default()) >= SLOW
+    }
+
     /// `checked` is when we last looked.
     fn hanging(&self, now: Instant, checked: Instant) -> Option<Hang> {
         let too_long = |since| now.saturating_duration_since(since) >= LIMIT;
@@ -79,6 +88,7 @@ impl Default for Guard {
             asked: None,
             known: None,
             blind: None,
+            took: Duration::ZERO,
         };
         Self {
             signs: Mutex::new(signs),
@@ -107,20 +117,32 @@ impl Guard {
         }
     }
 
+    /// Whether Docker takes long to answer, or did so when it was last asked.
+    pub fn docker_is_slow(&self) -> bool {
+        self.signs().docker_is_slow(Instant::now())
+    }
+
     /// Keep asking Docker for its containers, which costs it next to nothing.
     pub fn probe_docker(&self, mut client: Client, docker: fn() -> Option<DockerId>, every: u64) {
         while !sys::stopping() {
             if let Some(id) = docker() {
-                self.signs().asked = Some((id, Instant::now()));
+                let began = Instant::now();
+                self.signs().asked = Some((id, began));
                 let answer = client.ask(&Query::Containers);
                 if answer.is_ok() {
                     self.docker_answered(Some(id));
                 }
-                self.signs().asked = None;
+                {
+                    let mut signs = self.signs();
+                    signs.asked = None;
+                    signs.took = began.elapsed();
+                }
                 if answer.is_err_and(|e| e.starts_with(GONE)) {
                     self.signs().blind = Some(Instant::now());
                     return;
                 }
+            } else {
+                self.signs().took = Duration::ZERO; // the next Docker starts afresh
             }
             nap(every);
         }
@@ -196,6 +218,7 @@ mod tests {
                 asked: asked.map(|(id, t)| (id, at(t))),
                 known: known.map(|(id, t)| (id, at(t))),
                 blind: None,
+                took: Duration::ZERO,
             };
             Some((second, signs.hanging(at(second), at(second - 1))?))
         })
@@ -233,10 +256,30 @@ mod tests {
             asked: Some((ONE, start)),
             known: Some((ONE, start)),
             blind: None,
+            took: Duration::ZERO,
         };
         assert_eq!(signs.hanging(after(89), start), None);
         // Nothing else could answer us meanwhile either.
         assert_eq!(signs.hanging(after(90), start), Some(Hang::Server));
+    }
+
+    #[test]
+    fn a_slow_docker_is_noticed_while_it_is_slow() {
+        let start = Instant::now();
+        let after = |seconds| start + Duration::from_secs(seconds);
+        let mut signs = *Guard::default().signs();
+        assert!(!signs.docker_is_slow(after(999)));
+        signs.asked = Some((ONE, start));
+        assert!(!signs.docker_is_slow(after(2)));
+        assert!(signs.docker_is_slow(after(3)));
+        // It has answered, but how long did that take?
+        signs.asked = None;
+        signs.took = Duration::from_secs(5);
+        assert!(signs.docker_is_slow(after(6)));
+        signs.asked = Some((ONE, after(20)));
+        assert!(signs.docker_is_slow(after(20)));
+        signs.took = Duration::from_millis(20);
+        assert!(!signs.docker_is_slow(after(20)));
     }
 
     #[test]

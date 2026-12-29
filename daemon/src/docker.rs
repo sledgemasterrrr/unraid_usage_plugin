@@ -298,6 +298,8 @@ pub enum Trouble {
     Gone,
     /// Docker answered, but not with a result.
     Failed(String),
+    /// The server or Docker had other work to do for so long that we gave up.
+    GaveWay(String),
     /// Docker did not answer. It may still be busy with the request, so do not add another one.
     Broken(String),
 }

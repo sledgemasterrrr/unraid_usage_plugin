@@ -86,6 +86,16 @@ if [[ $storage == btrfs ]]; then # with containerd it may be done already
   is '.job == "idle" and .measured == 0 and ([.containers[] | select(.layer_bytes != null)] | length | . > 0 and . < 79)' || fail "did not stop, or lost what it knew"
   echo "stopped after $i s"
 fi
+
+echo "=== a slow Docker pauses a folder scan, long before the 90 s are over"
+kill -STOP "$dockerd"; sleep 20
+ask 'POST /scan' >/dev/null
+for ((i = 0; i < 20; i++)); do jq -e '.scan.waiting // "" | startswith("Docker")' >/dev/null <<<"$(ask 'GET /status')" && break; sleep 1; done
+kill -CONT "$dockerd"
+((i < 20)) || fail "a scan does not wait for a slow Docker"
+for ((i = 0; i < 60; i++)); do jq -e '.scan.disk == null' >/dev/null <<<"$(ask 'GET /status')" && break; sleep 1; done
+((i < 60)) || fail "the scan did not go on"
+
 ask 'POST /docker?start=1' >/dev/null
 for ((i = 0; i < 1200; i++)); do is '.job == "idle" and .measured > 0' && break; sleep 1; done
 is '.job == "idle" and .measured > 0 and .measure_error == null and ([.containers[] | select(.layer_bytes == null)] == [])' || { ask 'GET /docker' | jq '{measuring, measure_error, offline}'; fail "did not finish"; }

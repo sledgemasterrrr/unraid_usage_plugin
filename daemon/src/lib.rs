@@ -1,5 +1,6 @@
 pub mod api;
 pub mod app;
+pub mod brake;
 pub mod broker;
 pub mod config;
 pub mod diagnose;

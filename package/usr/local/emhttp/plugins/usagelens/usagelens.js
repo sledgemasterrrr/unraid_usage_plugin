@@ -250,7 +250,7 @@
     const parts = [['Images', u.layers_bytes], [known.length && missing ? `Container data (${known.length} of ${d.containers.length} measured)` : 'Container data', known.length ? sum(known, c => c.layer_bytes) : null], ['Volumes', u.volumes ? sum(u.volumes, v => v.bytes) : null], ['Logs', Object.keys(d.logs).length ? logs : null]].map(p => [p[0], p[1] ?? null]);
     const max = largest(parts.map(p => p[1]));
     return [
-      h('div', { class: 'ul-row ul-spread' }, h('span', { class: 'ul-muted' }, d.job === 'stopping' ? 'Stopping after this container…' : d.measuring ? `Measuring containers: ${d.measuring[0]} of ${d.measuring[1]} done` : d.job !== 'idle' ? 'Measuring starts…' : d.measured ? `Containers measured ${ago(d.measured, status.now)}` : 'Containers not measured yet'),
+      h('div', { class: 'ul-row ul-spread' }, h('span', { class: 'ul-muted' }, d.job === 'stopping' ? 'Stopping after this container…' : d.measuring ? `${d.waiting ? `Paused for ${d.waiting}` : 'Measuring containers'}: ${d.measuring[0]} of ${d.measuring[1]} done` : d.job !== 'idle' ? 'Measuring starts…' : d.measured ? `Containers measured ${ago(d.measured, status.now)}` : 'Containers not measured yet'),
         d.job !== 'idle' ? h('button', { type: 'button', disabled: d.job === 'stopping', onclick: () => askDocker({ stop: 1 }) }, 'Stop') : h('button', { type: 'button', disabled: !!d.offline, onclick: () => confirm(HEAVY) && askDocker({ start: 1 }) }, 'Measure containers')),
       silent && note('This may be out of date: Usage Lens did not answer just now. Trying again. ', silent),
       d.offline && note(d.offline),

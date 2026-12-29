@@ -1,5 +1,6 @@
 //! Shared state and the background workers.
 
+use crate::brake::{self, DiskUse, Reason};
 use crate::broker::{self, Client};
 use crate::config::{Config, Schedule};
 use crate::diagnose::diagnose;
@@ -28,6 +29,10 @@ const QUIET: Duration = Duration::from_secs(600);
 const FINDINGS: Duration = Duration::from_secs(600);
 /// Look inside a container's own layer only when it is at least this big.
 const INSPECT_LAYER_BYTES: u64 = 200 << 20;
+/// A container that took longer than this is not looked into further, which takes as long again.
+const LONG_MEASURE: Duration = Duration::from_secs(60);
+/// How long a measurement waits for a busy server or Docker before it gives up.
+const PATIENCE: Duration = Duration::from_secs(300);
 /// Below this the clock has not been set yet (servers without a battery-backed clock).
 const SANE_CLOCK: Time = 1_790_000_000;
 /// How long to wait for network time when the clock is far behind the history.
@@ -70,6 +75,8 @@ pub struct DockerState {
     pub measure_error: Option<String>,
     /// When somebody last had all containers measured.
     pub measured: Time,
+    /// What a measurement is waiting for.
+    pub waiting: Option<Reason>,
     /// While measuring: how many containers are done, and how many there are.
     pub measuring: Option<(usize, usize)>,
 }
@@ -115,6 +122,10 @@ pub struct App {
     pub guard: Guard,
     /// What needs the disks now: [`PARITY`], [`MOVER`], both or nothing.
     hold: AtomicU8,
+    /// What all heavy work must wait for.
+    brake: Mutex<Option<Reason>>,
+    patience: Duration,
+    long_measure: Duration,
     /// 0 = none, 1 = awake disks, 2 = all disks.
     scan_request: AtomicU8,
     /// [`IDLE`], [`ASKED`], [`RUNNING`] or [`STOPPING`].
@@ -153,6 +164,9 @@ impl App {
             }),
             guard: Guard::default(),
             hold: AtomicU8::new(0),
+            brake: Mutex::new(None),
+            patience: PATIENCE,
+            long_measure: LONG_MEASURE,
             scan_request: AtomicU8::new(0),
             docker_job: AtomicU8::new(IDLE),
         }
@@ -160,6 +174,16 @@ impl App {
 
     pub fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn look_around(&self) {
+        let docker = self.guard.docker_is_slow().then_some(brake::SLOW_DOCKER);
+        let reason = docker.or_else(|| brake::server(&self.roots.proc));
+        *self.brake.lock().unwrap_or_else(|e| e.into_inner()) = reason;
+    }
+
+    fn brake(&self) -> Option<Reason> {
+        *self.brake.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn request_scan(&self, wake: bool) {
@@ -202,6 +226,7 @@ impl App {
         let up = Instant::now();
         while !sys::stopping() {
             self.guard.alive();
+            self.look_around();
             let now = now();
             // A clock set backwards must not silence us until it catches up.
             next_sample = next_sample.min(now + SAMPLE_SECS);
@@ -474,8 +499,8 @@ impl App {
             return ScanResult::NotNow;
         };
         // Wait here first: after a long wait the disk may be asleep, or another disk.
-        if self.hold.load(Relaxed) != 0 {
-            if !self.wait_for_quiet(name, &scan::Progress::default(), wake) {
+        if self.hold.load(Relaxed) != 0 || self.brake().is_some() {
+            if !self.wait_for_quiet(name, &scan::Progress::default(), wake, &mut || None) {
                 return ScanResult::NotNow;
             }
             match self.may_read(name, wake) {
@@ -500,7 +525,15 @@ impl App {
             rest_percent: self.config.rest_percent,
             limits: scan::Limits::for_disks(self.state().storage.disks.len()),
         };
-        let mut gate = |progress: &scan::Progress| self.wait_for_quiet(name, progress, wake);
+        let mut disk_use = DiskUse::new(&self.roots, &disk, Instant::now());
+        let mut gate = |progress: &scan::Progress| {
+            let mut others = || {
+                disk_use
+                    .by_others(Instant::now())
+                    .then_some(brake::BUSY_DISK)
+            };
+            self.wait_for_quiet(name, progress, wake, &mut others)
+        };
         // From before the scan, so that changes during the scan are noticed too.
         let free = sys::fs_space(&disk.mount).map_or(0, |s| s.1);
         let written = written(&self.roots, &all_devices(&self.state().storage.disks));
@@ -515,17 +548,22 @@ impl App {
         ScanResult::Done
     }
 
-    /// During a scan: report progress, and wait while a parity check or the mover needs the
-    /// disks. `false` ends the scan: we are stopping, or the disk went to sleep meanwhile.
-    fn wait_for_quiet(&self, name: &str, progress: &scan::Progress, wake: bool) -> bool {
+    /// During a scan: report progress, and wait while the server, a parity check, the mover or
+    /// `others` need the disks more. `false` ends the scan: we are stopping, or the disk went to sleep meanwhile.
+    fn wait_for_quiet(
+        &self,
+        name: &str,
+        progress: &scan::Progress,
+        wake: bool,
+        others: &mut dyn FnMut() -> Option<Reason>,
+    ) -> bool {
         let mut waited = false;
         loop {
             if sys::stopping() {
                 return false;
             }
-            let hold = self.hold.load(Relaxed);
-            let waiting = match hold {
-                0 => None,
+            let waiting = match self.hold.load(Relaxed) {
+                0 => self.brake().or_else(&mut *others),
                 h if h & PARITY != 0 => Some("parity check"),
                 _ => Some("mover"),
             };
@@ -541,7 +579,7 @@ impl App {
                     return false;
                 }
             }
-            if hold == 0 {
+            if waiting.is_none() {
                 // It may have gone to sleep during the wait, so look again before reading.
                 return !waited || self.may_read(name, wake).is_some();
             }
@@ -588,11 +626,14 @@ impl App {
             plan.findings = at;
             let mut state = self.state();
             state.docker.measuring = None;
+            state.docker.waiting = None;
             state.docker.measure_error = match &result {
-                Err(Trouble::Failed(e) | Trouble::Broken(e)) => Some(e.clone()),
+                Err(Trouble::Failed(e) | Trouble::GaveWay(e) | Trouble::Broken(e)) => {
+                    Some(e.clone())
+                }
                 _ => None,
             };
-        } else if result.is_ok() && at >= plan.sizes {
+        } else if result.is_ok() && at >= plan.sizes && self.brake().is_none() {
             plan.sizes = at + DOCKER_SIZES;
             plan.findings = at;
             result = self.known_sizes(client);
@@ -654,7 +695,7 @@ impl App {
             end => return end,
         }
         problems.extend(self.measure_containers(client)?);
-        let volumes = self.ask_gently(client, &Query::Volumes);
+        let volumes = self.ask_gently(client, &Query::Volumes, &mut Duration::default());
         match volumes.and_then(|body| docker::parse_usage(&body).map_err(Trouble::Failed)) {
             Ok(usage) => {
                 let mut state = self.state();
@@ -703,8 +744,11 @@ impl App {
     }
 
     fn measure_container(&self, client: &mut Client, c: &Container) -> Result<(), Trouble> {
-        let body = match self.ask_gently(client, &Query::Measure(c.id.clone())) {
-            Err(end @ (Trouble::Stopped | Trouble::Broken(_))) => return Err(end),
+        let mut took = Duration::ZERO;
+        let body = match self.ask_gently(client, &Query::Measure(c.id.clone()), &mut took) {
+            Err(end @ (Trouble::Stopped | Trouble::GaveWay(_) | Trouble::Broken(_))) => {
+                return Err(end)
+            }
             answer => answer,
         };
         let bytes = body.as_ref().ok();
@@ -721,6 +765,11 @@ impl App {
         let body = body?;
         let bytes = bytes.ok_or(Trouble::Failed("Docker cannot tell its size.".into()))?;
         if bytes >= INSPECT_LAYER_BYTES {
+            if took >= self.long_measure {
+                return Err(Trouble::Failed(
+                    "it is so large that Docker was not made to look for what is in it.".into(),
+                ));
+            }
             let pid = docker::parse_pid(&body).map_err(Trouble::Failed)?;
             let entries = self.inspect_layer(client, c, pid)?;
             self.state().docker.layers.insert(c.id.clone(), entries);
@@ -729,17 +778,42 @@ impl App {
     }
 
     /// For requests that are hard work for Docker: not after a stop, and followed by a rest as
-    /// long as the work took, whether it succeeded or not.
-    fn ask_gently(&self, client: &mut Client, query: &Query) -> Result<Vec<u8>, Trouble> {
-        if !self.may_go_on() {
-            return Err(Trouble::Stopped);
-        }
+    /// long as the work took, whether it succeeded or not. Adds that time to `took`.
+    fn ask_gently(
+        &self,
+        client: &mut Client,
+        query: &Query,
+        took: &mut Duration,
+    ) -> Result<Vec<u8>, Trouble> {
+        self.give_way()?;
         let began = Instant::now();
         let answer = client.ask(query).map_err(Trouble::from);
+        *took += began.elapsed();
         if !matches!(answer, Err(Trouble::Broken(_))) {
             self.rest(began.elapsed());
         }
         answer
+    }
+
+    /// Wait until neither the server nor Docker is short of anything, but not for ever.
+    fn give_way(&self) -> Result<(), Trouble> {
+        let began = Instant::now();
+        loop {
+            if !self.may_go_on() {
+                return Err(Trouble::Stopped);
+            }
+            let reason = self.brake();
+            self.state().docker.waiting = reason;
+            let Some(reason) = reason else {
+                return Ok(());
+            };
+            if began.elapsed() >= self.patience {
+                return Err(Trouble::GaveWay(format!(
+                    "Usage Lens stopped measuring to make way for {reason}. Try again at a quieter time."
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }
 
     fn may_go_on(&self) -> bool {
@@ -776,7 +850,11 @@ impl App {
         c: &Container,
         pid: Option<u32>,
     ) -> Result<Vec<LayerEntry>, Trouble> {
-        let body = self.ask_gently(client, &Query::Changes(c.id.clone()))?;
+        let body = self.ask_gently(
+            client,
+            &Query::Changes(c.id.clone()),
+            &mut Duration::default(),
+        )?;
         let paths = docker::parse_changes(&body).map_err(Trouble::Failed)?;
         // Seen through the container's own root, so this works with every storage driver.
         let root = pid.map(|pid| self.roots.proc.join(pid.to_string()).join("root"));
@@ -1155,6 +1233,7 @@ mod tests {
         old: bool,
         /// What happens while it works on a request.
         meanwhile: fn(&App, &Query),
+        set_up: fn(&mut App),
     }
 
     impl Default for FakeDocker {
@@ -1165,6 +1244,7 @@ mod tests {
                 measure: |i| Ok(if i == 0 { GB } else { 1000 }),
                 old: false,
                 meanwhile: |_, _| {},
+                set_up: |_| {},
             }
         }
     }
@@ -1196,7 +1276,8 @@ mod tests {
             let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
             let asked = Arc::new(Mutex::new(Vec::new()));
             let log = asked.clone();
-            let app = App::new(Config::default(), Roots::default(), History::default());
+            let mut app = App::new(Config::default(), Roots::default(), History::default());
+            (self.set_up)(&mut app);
             let app = Arc::new(app);
             let shared = app.clone();
             std::thread::spawn(move || {
@@ -1377,6 +1458,104 @@ mod tests {
             assert_eq!(docker.measured > 0, what == "volumes");
             assert_eq!(docker.containers[0].layer_bytes, Some(GB), "{what}");
         }
+    }
+
+    #[test]
+    fn a_measurement_gives_way_to_a_busy_server() {
+        let docker = FakeDocker {
+            meanwhile: |app, q| {
+                if matches!(q, Query::Measure(id) if id.as_str().ends_with("02")) {
+                    *app.brake.lock().unwrap() = Some(brake::SLOW_DOCKER);
+                }
+            },
+            set_up: |app| app.patience = Duration::from_millis(500),
+            ..FakeDocker::default()
+        };
+        let (app, mut client, asked) = docker.start();
+        let mut plan = DockerPlan::new(Instant::now());
+        // It gets better in time, and later it does not.
+        app.request_docker(false);
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                while app.state().docker.waiting.is_none() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert_eq!(count(&asked, is_heavy), 4);
+                *app.brake.lock().unwrap() = None;
+            });
+            app.docker_round(&mut client, &mut plan, Instant::now());
+        });
+        assert_eq!(count(&asked, is_heavy), 81);
+        let state = app.state().docker.clone();
+        assert_eq!((state.measure_error, state.waiting), (None, None));
+
+        app.request_docker(false);
+        app.docker_round(&mut client, &mut plan, Instant::now());
+        assert_eq!(count(&asked, is_heavy), 81 + 4);
+        let state = app.state().docker.clone();
+        let error = state.measure_error.unwrap();
+        assert!(error.contains(brake::SLOW_DOCKER), "{error}");
+        assert_eq!((state.waiting, app.docker_job()), (None, "idle"));
+        // Nor is there any unasked work while the server is busy.
+        let later = Instant::now() + 2 * QUIET;
+        let all = asked.lock().unwrap().len();
+        app.docker_round(&mut client, &mut plan, later);
+        assert_eq!(asked.lock().unwrap().len(), all + 1);
+        *app.brake.lock().unwrap() = None;
+        app.docker_round(&mut client, &mut plan, later);
+        assert!(asked.lock().unwrap().len() > all + 2);
+    }
+
+    #[test]
+    fn a_container_that_took_long_is_not_looked_into_further() {
+        let docker = FakeDocker {
+            count: 1,
+            set_up: |app| app.long_measure = Duration::ZERO,
+            ..FakeDocker::default()
+        };
+        let (app, mut client, asked) = docker.start();
+        app.request_docker(false);
+        let now = Instant::now();
+        app.docker_round(&mut client, &mut DockerPlan::new(now), now);
+        assert_eq!(count(&asked, |q| matches!(q, Query::Changes(_))), 0);
+        let state = app.state().docker.clone();
+        assert_eq!(state.containers[0].layer_bytes, Some(GB));
+        assert!(state.measure_error.unwrap().contains("c0: it is so large"));
+    }
+
+    #[test]
+    fn a_scan_waits_while_the_server_or_others_need_the_disk() {
+        let app = Arc::new(App::new(
+            Config::default(),
+            Roots::default(),
+            History::default(),
+        ));
+        for (reason, others) in [
+            (Some(brake::SLOW_DOCKER), None),
+            (None, Some(brake::BUSY_DISK)),
+        ] {
+            *app.brake.lock().unwrap() = reason;
+            let others = Arc::new(Mutex::new(others));
+            let (shared, theirs) = (app.clone(), others.clone());
+            let scan = std::thread::spawn(move || {
+                let mut others = || *theirs.lock().unwrap();
+                // Without a disk to come back to, the end of the wait is also the end of the scan.
+                shared.wait_for_quiet("disk1", &scan::Progress::default(), false, &mut others)
+            });
+            let expected = reason.or(*others.lock().unwrap());
+            let since = Instant::now();
+            while app.state().scan.waiting != expected {
+                assert!(since.elapsed() < Duration::from_secs(5), "does not wait");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!scan.is_finished());
+            *app.brake.lock().unwrap() = None;
+            *others.lock().unwrap() = None;
+            assert!(!scan.join().unwrap());
+        }
+        let free = &mut || None;
+        assert!(app.wait_for_quiet("disk1", &scan::Progress::default(), false, free));
     }
 
     #[test]
