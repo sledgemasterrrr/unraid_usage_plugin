@@ -90,6 +90,8 @@ PY
 }
 
 pids=()
+# On a fresh machine both builds would create these at the same moment, and one could fail.
+mkdir -p target/check
 run rust rust
 run rust-linux rust_linux
 run shell shell

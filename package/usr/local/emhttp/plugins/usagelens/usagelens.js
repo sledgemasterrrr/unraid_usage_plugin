@@ -216,7 +216,14 @@
       f.commands.map(c => h('div', {}, h('div', { class: 'ul-row ul-small', style: { marginBottom: '4px' } }, tag(c.risk, RISK[c.risk]), h('span', {}, c.what)), h('div', { class: 'ul-cmd' }, h('code', {}, c.text), copyButton(c.text)))));
   }
   let dockerTimer = 0, lastDocker = null;
-  const askDocker = params => act('/docker', params).then(refresh);
+  async function askDocker(params) {
+    try {
+      await api('/docker', params, true);
+      // Known now, even if the next answer gets lost.
+      if (lastDocker) lastDocker.job = params.start ? 'asked' : 'stopping';
+    } catch (e) { alert(e.message); }
+    refresh();
+  }
   const HEAVY = 'To measure a container, Docker looks through its files. If Docker keeps its data on btrfs or ZFS, it even compares all of them with the image. Usage Lens does one container at a time and rests in between, but Docker and the server can still be slow meanwhile. With many containers this can take an hour or more. You can stop at any time.\n\nMeasure now?';
   function waitForDocker(delay) {
     dockerTimer = setTimeout(() => {
@@ -225,16 +232,17 @@
     }, delay);
   }
   async function docker() {
-    let d, silent;
-    try { d = lastDocker = await api('/docker'); } catch (e) {
-      // Keep what was there: a measurement may still run, and then its Stop button is needed.
-      if (state.tab === 'docker') { clearTimeout(dockerTimer); waitForDocker(10000); }
-      if (!lastDocker || !lastDocker.job) throw e;
-      d = lastDocker; silent = e.message;
-    }
+    const mine = turn;
+    let d = null, silent;
+    try { d = await api('/docker'); } catch (e) { silent = e.message; }
+    if (mine !== turn) return []; // a newer request is on its way, and this answer may be old
     clearTimeout(dockerTimer);
+    if (silent) waitForDocker(10000);
+    // Keep what was there: a measurement may still run, and then its Stop button is needed.
+    d = lastDocker = d || lastDocker;
+    if (!d) throw new Error(silent);
     if (!d.job) return [note('Usage Lens is being updated. Please reload this page in a minute.')]; // still the old service
-    if (silent || d.job !== 'idle') waitForDocker(silent || d.job === 'running' ? 10000 : 3000);
+    if (!silent && d.job !== 'idle') waitForDocker(d.job === 'running' ? 10000 : 3000);
     const known = d.containers.filter(c => c.layer_bytes !== null), missing = d.containers.length - known.length;
     const u = d.usage || {}, sum = (list, f) => list.reduce((n, x) => n + (f(x) || 0), 0), logs = Object.values(d.logs).reduce((a, b) => a + b, 0);
     const parts = [['Images', u.layers_bytes], [known.length && missing ? `Container data (${known.length} of ${d.containers.length} measured)` : 'Container data', known.length ? sum(known, c => c.layer_bytes) : null], ['Volumes', u.volumes ? sum(u.volumes, v => v.bytes) : null], ['Logs', Object.keys(d.logs).length ? logs : null]].map(p => [p[0], p[1] ?? null]);

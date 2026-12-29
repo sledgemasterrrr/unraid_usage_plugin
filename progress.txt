@@ -111,3 +111,10 @@ Started: 2026-12-28
 - **Learnings for future iterations:**
   - "One at a time" holds only if no other request does the same work in bulk. Check every request of a job, not just the main one.
 ---
+## 2026-12-29 - US-018 (fourth review round)
+- Codex: the containerd blocker is fixed. HOLD only because CI failed: the two cargo runs in check.sh raced to create `target` on a fresh machine. Not reproduced on macOS (0 of 150); the folders now exist before both start.
+- Page: a start whose next answer gets lost still shows Stop, and a late old answer no longer replaces a newer one. Seen in a light and a dark theme.
+- Files changed: check.sh, usagelens.js
+- **Learnings for future iterations:**
+  - Test pages with answers that fail and answers that arrive in the wrong order, not only with good ones.
+---
