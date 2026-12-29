@@ -7,29 +7,16 @@ on:
 permissions:
   contents: read
 jobs:
-  lint:
+  check:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
       - run: |
-          rustup toolchain install stable --profile minimal -c clippy -c rustfmt
+          rustup toolchain install stable --profile minimal -c clippy -c rustfmt -t x86_64-unknown-linux-musl
           sudo apt-get update -q && sudo apt-get install -yq shellcheck php-cli
-      - name: Format and lint
-        run: |
-          cargo fmt --check
-          cargo clippy --locked --all-targets -- -D warnings
-          shellcheck build.sh tests/*.sh package/usr/local/emhttp/plugins/usagelens/{scripts,event}/*
-          find package -name '*.php' -print0 | xargs -0 -n1 php -l
-          for f in package/usr/local/emhttp/plugins/usagelens/*.page; do sed '1,/^---$/d' "$f" > /tmp/page.php; php -l /tmp/page.php; done
-          for f in package/usr/local/emhttp/plugins/usagelens/*.js; do node --check "$f"; done
-      - name: Forbidden patterns
-        run: |
-          # "! grep" would not stop this script, so fail explicitly.
-          if grep -rnE 'innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(' package; then exit 1; fi
-          if grep -rnE 'shell_exec|\bexec\(|system\(|passthru|popen|proc_open|unlink|file_put_contents|fopen' package --include='*.php' --include='*.page'; then exit 1; fi
-          # Only these files may contain unsafe code.
-          test "$(grep -rlE 'allow\(unsafe_code\)' daemon/src | sort | tr '\n' ' ')" = "daemon/src/sandbox.rs daemon/src/sys.rs "
+      - name: All checks
+        run: ./check.sh
       - name: Known vulnerabilities in dependencies
         run: |
           v=0.23.0
@@ -37,14 +24,12 @@ jobs:
           echo "4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811  /tmp/audit.tgz" | sha256sum -c
           tar xzf /tmp/audit.tgz -C /tmp
           /tmp/cargo-audit-*/cargo-audit audit
-  test:
+  lock-down:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
       - run: rustup toolchain install stable --profile minimal -t x86_64-unknown-linux-musl
-      - name: Unit tests
-        run: cargo test --locked
       - name: Lock-down test on a real kernel
         run: |
           cargo test --locked --target x86_64-unknown-linux-musl --test sandbox --no-run
@@ -75,7 +60,7 @@ jobs:
           path: dist/
   release:
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [lint, test, package]
+    needs: [check, lock-down, package]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

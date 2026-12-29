@@ -140,8 +140,21 @@ step "not one file, time stamp or container changed"
 [[ $(docker ps -aq --no-trunc | sort | sha256sum) == "$containers_before" ]] || fail "containers changed"
 echo "ok: disks are byte-for-byte as before"
 
+step "searching and measuring read nothing from the disks"
+# With empty caches, anything the daemon looked up on a disk would show here.
+sectors_read() { awk '{print $3}' "/sys/block/$(loop_of /mnt/disk1)/stat" "/sys/block/$(loop_of /mnt/cache)/stat" | paste -sd ' '; }
+sync; echo 3 > /proc/sys/vm/drop_caches; sleep 1
+reads_before=$(sectors_read)
+for ((i = 0; i < 20; i++)); do
+  for r in "/files?min=$((i * 10000000))" '/files?text=show' '/tree?path=media' /summary '/report?range=year' /docker /status; do
+    jq -e '.error | not' >/dev/null <<<"$(ask "GET $r")" || fail "no answer to $r"
+  done
+done
+sleep 65 # every one-minute measurement runs at least once
+[[ $(sectors_read) == "$reads_before" ]] || fail "disks were read: sectors $reads_before, now $(sectors_read)"
+echo "ok: 140 requests and a minute of measuring, 0 sectors read"
+
 step "container traffic is measured and lands on the right disk"
-sleep 65
 docker exec good sh -c 'dd if=/dev/zero of=/config/t bs=1M count=200 conv=fsync 2>/dev/null; rm /config/t'
 wait_for 100 "200 MB to cache by 'good'" 'GET /report?range=24h' '[.containers[] | select(.name == "good") | .pool.write] | add // 0 | . > 190000000 and . < 320000000'
 

@@ -1,0 +1,31 @@
+## Codebase Patterns
+- Run ./check.sh before every commit. CI runs the same file plus the tests that need root, disks and Docker.
+- Everything opened for writing is opened in main.rs before lock_down(). After it, no file can be opened for writing.
+- A new system call must be added to the allowlist in sandbox.rs, or it fails with EPERM on Linux only, not on a Mac.
+- Dangerous std functions are forbidden in clippy.toml. Do not add an `allow`; if you think you need one, ask for a review.
+- Suggested commands: quote every name with the helper in diagnose.rs. Nothing ever runs them.
+- Web pages: build elements with h() from usagelens-lib.js. innerHTML is forbidden and check.sh looks for it.
+- Sizes are decimal (1 GB = 1,000,000,000 bytes), as in Unraid.
+- Times are stored in UTC. A day starts at local midnight, so always use the offset of that date, not today's.
+- `! command` does not stop a script under `bash -e`. Write `if command; then exit 1; fi` or `! command || fail`.
+- `prog 2> >(cat ...) &` makes the shell's helper a child of prog. Find the broker by name, not with a bare `pgrep -P`.
+- A "fixed" finding needs a test that failed before. One review round was reported as fixed when some fixes were incomplete.
+
+# Ralph Progress Log
+Started: 2026-12-28
+---
+## 2026-12-28 - US-001 to US-006 (before the Ralph files existed)
+- Daemon, broker, scanner, history, traffic, diagnostics, web pages, package, CI, fuzzing and two review rounds. See git log.
+- **Learnings for future iterations:**
+  - The code that still runs as root is the dangerous part: the service script and start-up order. Both serious review rounds found bugs there.
+  - Every file we write must carry our own format name, so that a foreign file with the same name is refused and not overwritten.
+  - The page was viewed with sample data in light and dark themes, not inside a real Unraid webGui.
+---
+## 2026-12-28 - US-002 test repair, US-007, US-008
+- The end-to-end test failed on 848e28c: it took the shell's log helper for an unlocked broker. The check is now by name and wants exactly one.
+- Added check.sh, the zero-disk-read test and tests/web.test.js. No product code changed.
+- Files changed: check.sh, tests/integration.sh, tests/web.test.js, .github/workflows/ci.yml, AGENTS.md, prd.json, tasks/
+- **Learnings for future iterations:**
+  - Empty the kernel's caches before measuring reads, or a lookup on disk would go unseen.
+  - cargo locks its target folder, so check.sh lints for Linux in target/check to run both at once.
+---
