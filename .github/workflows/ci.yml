@@ -25,13 +25,17 @@ jobs:
           for f in package/usr/local/emhttp/plugins/usagelens/*.js; do node --check "$f"; done
       - name: Forbidden patterns
         run: |
-          ! grep -rnE 'innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(' package
-          ! grep -rnE 'shell_exec|\bexec\(|system\(|passthru|popen|proc_open|unlink|file_put_contents|fopen' package --include='*.php' --include='*.page'
+          # "! grep" would not stop this script, so fail explicitly.
+          if grep -rnE 'innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(' package; then exit 1; fi
+          if grep -rnE 'shell_exec|\bexec\(|system\(|passthru|popen|proc_open|unlink|file_put_contents|fopen' package --include='*.php' --include='*.page'; then exit 1; fi
           # Only these files may contain unsafe code.
           test "$(grep -rlE 'allow\(unsafe_code\)' daemon/src | sort | tr '\n' ' ')" = "daemon/src/sandbox.rs daemon/src/sys.rs "
       - name: Known vulnerabilities in dependencies
         run: |
-          curl -sSfL https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv0.21.2/cargo-audit-x86_64-unknown-linux-musl-v0.21.2.tgz | tar xz -C /tmp
+          v=0.23.0
+          curl -sSfLo /tmp/audit.tgz "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v$v/cargo-audit-x86_64-unknown-linux-musl-v$v.tgz"
+          echo "4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811  /tmp/audit.tgz" | sha256sum -c
+          tar xzf /tmp/audit.tgz -C /tmp
           /tmp/cargo-audit-*/cargo-audit audit
   test:
     runs-on: ubuntu-24.04
@@ -58,7 +62,7 @@ jobs:
           version=${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '2000.01.01' }}
           ./build.sh "$version"
           tar tvf dist/*.txz | tee /tmp/list
-          ! grep -vE '^(drwxr-xr-x|-rwxr-xr-x|-rw-r--r--) root/root ' /tmp/list
+          if grep -vE '^(drwxr-xr-x|-rwxr-xr-x|-rw-r--r--) root/root ' /tmp/list; then exit 1; fi
       - name: End-to-end with real disks and Docker
         run: |
           # Unraid has no systemd, so its Docker uses the cgroupfs driver.
