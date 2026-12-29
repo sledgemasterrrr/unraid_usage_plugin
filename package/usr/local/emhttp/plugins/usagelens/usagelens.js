@@ -53,7 +53,9 @@
     const scanNow = h('button', { type: 'button', disabled: !!scan.disk, title: 'Reads folder information from disks that are awake', onclick: () => act('/scan', {}) }, 'Scan now');
     head.replaceChildren(
       h('div', { class: 'ul-row ul-spread' },
-        h('span', { class: 'ul-tag ul-readonly', 'data-icon': '✓', title: 'The Linux kernel blocks this program from writing, renaming or deleting files. It checks this every time it starts.' }, 'Read-only, enforced by the kernel'),
+        h('div', { class: 'ul-row' },
+          h('span', { class: 'ul-tag ul-readonly', 'data-icon': '✓', title: 'The Linux kernel blocks this program from writing, renaming or deleting files. It checks this every time it starts.' }, 'Read-only, enforced by the kernel'),
+          status.limited && h('span', { class: 'ul-tag ul-readonly', 'data-icon': '✓', title: 'The Linux kernel does not let this program use more than this, whatever goes wrong inside it.' }, 'At most half a core and 512 MB')),
         h('div', { class: 'ul-row' }, h('span', { class: 'ul-muted ul-small' }, scanText), scanNow)),
       status.storage_error ? note('Unraid state could not be read: ', status.storage_error) : '',
       h('div', { class: 'ul-row ul-tabs', role: 'tablist' }, TABS.map(([id, name]) =>

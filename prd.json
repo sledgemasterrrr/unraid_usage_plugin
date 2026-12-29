@@ -297,7 +297,7 @@
         "./check.sh passes",
         "CI is green on the commit"
       ],
-      "priority": 20,
+      "priority": 24,
       "passes": false,
       "notes": "Found in the third review of US-018, older than that story. Only our own Docker page would wait: no extra load for the server, and it ends when Docker restarts."
     },
@@ -321,6 +321,73 @@
       "priority": 19,
       "passes": true,
       "notes": "Checked on commit fef111e, CI included. With Docker frozen while 79 containers were being measured, the daemon ended after 96 s, noted why, refused to start, and had its unsaved history afterwards. The service script stays off after start, restart, Apply with No and Apply from an older page, and starts after Yes. Our own hang, a busy server and a starting or restarted Docker are covered by unit tests only. Page, tile and settings were seen in a light and a dark theme with test data; the settings page itself was only run with stand-ins for Unraid (tests/pages.php). Codex: RELEASE after four rounds. Not checked: a real server (US-011)."
+    },
+    {
+      "id": "US-021",
+      "title": "Limits that the kernel enforces",
+      "description": "As the owner, I want a hard limit on what Usage Lens can use, so that even a bug in it cannot take the server's memory or processor.",
+      "acceptanceCriteria": [
+        "The service script puts the daemon and both brokers in a control group of their own: half a processor core, 512 MB including the kernel's caches, 24 threads",
+        "Shown in CI: a program in that group that takes more memory is ended together with Usage Lens, and nothing else is; one that computes gets half a core",
+        "All of it runs at low processor priority, is the first to go when the server runs out of memory, and leaves no core files",
+        "Without control groups it still starts, with a limit on memory per process",
+        "The page says when the limits are in force, seen in a light and a dark theme",
+        "Someone other than the author reviewed it",
+        "./check.sh passes",
+        "CI is green on the commit"
+      ],
+      "priority": 20,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-022",
+      "title": "Give way when the server is busy",
+      "description": "As the owner, I want Usage Lens to pause its heavy work as soon as the server or Docker gets slow, not only after 90 seconds.",
+      "acceptanceCriteria": [
+        "Folder scans and container measurements pause while Docker takes 3 seconds to answer, the processors are overloaded or memory is short",
+        "A scan pauses while something else keeps that spinning disk busy",
+        "A measurement that cannot go on for 5 minutes ends and says why",
+        "A container that took over a minute to measure is not looked into further",
+        "The page says why it is paused, seen in a light and a dark theme",
+        "Someone other than the author reviewed it",
+        "./check.sh passes",
+        "CI is green on the commit"
+      ],
+      "priority": 21,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-023",
+      "title": "Stay off after a crash during heavy work",
+      "description": "As the owner, I want Usage Lens to stay off if the server went down while it was measuring, so that it can never cause a crash at every start.",
+      "acceptanceCriteria": [
+        "The note on the flash drive says that work is under way before it starts, and stops saying so when it ends, also at a normal stop",
+        "Killed during a scan, it does not start again until somebody chooses Yes in the settings, which say why",
+        "Killed at any other time, it starts as usual",
+        "Someone other than the author reviewed it",
+        "./check.sh passes",
+        "CI is green on the commit"
+      ],
+      "priority": 22,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-024",
+      "title": "A stuck Usage Lens cannot hold up the Unraid pages",
+      "description": "As the owner, I want the pages to give up quickly on a Usage Lens that does not answer, because all Unraid pages share the same few PHP processes.",
+      "acceptanceCriteria": [
+        "A request ends after 5 seconds in total, however slowly the answer arrives, with a test",
+        "A page has one background request under way at most, and asks less often while there is no answer",
+        "Someone other than the author reviewed it",
+        "./check.sh passes",
+        "CI is green on the commit"
+      ],
+      "priority": 23,
+      "passes": false,
+      "notes": ""
     }
   ]
 }

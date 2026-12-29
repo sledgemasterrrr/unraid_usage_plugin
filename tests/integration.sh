@@ -234,6 +234,38 @@ exec 7<&-
 # Processes end while we look, so only the output counts, not the exit code of find.
 held() { local found; found=$(find /proc/[0-9]*/fd -lname '/mnt/disk1' 2>/dev/null || true); [[ -n $found ]] && echo "$found"; }
 ends_within 5 held || fail "a disk is kept busy by $(held)"
+step "limits: whatever goes wrong in Usage Lens, the kernel holds it back"
+group=/sys/fs/cgroup/usagelens own=/var/run/usagelens/usagelens.sock
+mapfile -t ours < <(pgrep -x usagelensd | sort -n)
+[[ $(sort -n $group/cgroup.procs) == "$(printf '%s\n' "${ours[@]}")" ]] || fail "not exactly our three processes are limited: $(cat $group/cgroup.procs)"
+for p in "${ours[@]}"; do
+  [[ $(cat "/proc/$p/oom_score_adj") == 1000 ]] || fail "others would go first when memory runs out"
+  [[ $(ps -o ni= -p "$p") -ge 10 ]] || fail "$p has normal priority"
+  grep -Eq '^Max core file size +0 ' "/proc/$p/limits" || fail "$p may leave a core file"
+  grep -Eq '^Max address space +1073741824 ' "/proc/$p/limits" || fail "$p has no memory limit of its own"
+done
+[[ $(printf 'GET /status\n' | timeout 20 socat -t20 - "UNIX-CONNECT:$own" | jq .limited) == true ]] || fail "does not know that it is limited"
+grep -H . $group/{cpu.max,cpu.weight,memory.max,memory.swap.max,memory.oom.group,pids.max,memory.current,pids.current}
+used() { awk '/^usage_usec/{print $2}' $group/cpu.stat; }
+before=$(used); bash -c "echo \$\$ > $group/cgroup.procs; exec timeout 6 sh -c 'while :; do :; done'" || true
+used=$((($(used) - before) / 1000)); echo "a runaway loop got $used ms of processor time in 6 s"
+((used > 1500 && used < 3600)) || fail "the processor limit does not work"
+# Something in our group takes all the memory it can get. The kernel ends the whole group.
+others=$(docker ps -q | sort)
+code=0; bash -c "echo \$\$ > $group/cgroup.procs; exec tail /dev/zero" || code=$?
+((code == 137)) || fail "the memory limit does not work: $code"
+ends_within 5 pgrep -x usagelensd || fail "only a part of Usage Lens was ended"
+[[ $(docker ps -q | sort) == "$others" ]] || fail "something else was ended too"
+"$rc" start
+# A kernel without these control groups: it starts all the same.
+"$rc" stop; mkdir "$work/noctl"; mount --bind "$work/noctl" /sys/fs/cgroup
+"$rc" start || fail "does not start without control groups"
+umount /sys/fs/cgroup
+[[ $(pgrep -xc usagelensd) == 3 ]] || fail "expected one daemon and two brokers"
+! grep -q usagelens "/proc/$(cat /var/run/usagelens/usagelens.pid)/cgroup" || fail "it was limited after all, so this tested nothing"
+[[ $(printf 'GET /status\n' | timeout 20 socat -t20 - "UNIX-CONNECT:$own" | jq .limited) == false ]] || fail "claims limits it does not have"
+
+step "service script: stopping during a restart, a late start and a stuck lock"
 "$rc" status; "$rc" restart
 [[ $(pgrep -xc usagelensd) == 3 ]] || fail "restart left something behind"
 # The array stops while a restart hangs on a daemon that does not react.

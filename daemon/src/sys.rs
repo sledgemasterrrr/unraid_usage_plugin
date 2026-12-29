@@ -1,7 +1,7 @@
 //! The few libc calls std does not offer. All of them only read, or lower our own priority.
 #![allow(unsafe_code)]
 
-use crate::model::Time;
+use crate::model::{Roots, Time};
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -102,6 +102,18 @@ pub fn lowest_priority() {
 #[cfg(not(target_os = "linux"))]
 pub fn lowest_priority() {}
 
+/// Whether the kernel limits our memory and processor time, as the service script arranged.
+pub fn is_limited(roots: &Roots) -> bool {
+    let has_limit = |file: &str| {
+        let path = roots.sys.join("fs/cgroup/usagelens").join(file);
+        std::fs::read_to_string(path).is_ok_and(|s| s.starts_with(|c: char| c.is_ascii_digit()))
+    };
+    let group = std::fs::read_to_string(roots.proc.join("self/cgroup"));
+    group.is_ok_and(|g| g.lines().any(|l| l == "0::/usagelens"))
+        && has_limit("memory.max")
+        && has_limit("cpu.max")
+}
+
 /// Close every descriptor we were started with except the standard three, and point those at
 /// `/dev/null`. Only stderr may stay as it is, if it is a pipe, a socket or a terminal. The lock stops us from opening files for writing, so nothing
 /// writable may be handed in through the back door either. Call first, before opening anything.
@@ -164,6 +176,34 @@ pub fn fork_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn limits_are_claimed_only_if_they_hold_for_us() {
+        let dir = std::env::temp_dir().join(format!("usagelens-limits-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let roots = Roots {
+            proc: dir.join("proc"),
+            sys: dir.join("sys"),
+            ..Roots::default()
+        };
+        let group = roots.sys.join("fs/cgroup/usagelens");
+        std::fs::create_dir_all(&group).unwrap();
+        std::fs::create_dir_all(roots.proc.join("self")).unwrap();
+        for (ours, memory, cpu, expected) in [
+            ("0::/usagelens\n", "536870912\n", "50000 100000\n", true),
+            ("0::/\n", "536870912\n", "50000 100000\n", false),
+            ("0::/usagelens\n", "max\n", "50000 100000\n", false),
+            ("0::/usagelens\n", "536870912\n", "max 100000\n", false),
+        ] {
+            std::fs::write(roots.proc.join("self/cgroup"), ours).unwrap();
+            std::fs::write(group.join("memory.max"), memory).unwrap();
+            std::fs::write(group.join("cpu.max"), cpu).unwrap();
+            assert_eq!(is_limited(&roots), expected, "{ours} {memory} {cpu}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!is_limited(&roots));
+    }
 
     #[test]
     fn offset_changes_are_found_to_the_second() {
