@@ -4,7 +4,7 @@ use crate::model::{
     Container, ContainerId, ContainerIo, DiskIo, DiskKind, Io, IoByTarget, IoSample, Roots,
     Storage, Time,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
@@ -61,6 +61,14 @@ fn diskstats(data: &str) -> (HashMap<String, String>, Counters) {
         }
     }
     (names, sectors)
+}
+
+/// Bytes written to these devices since the server started. Devices the kernel does not list
+/// are left out.
+pub fn written(roots: &Roots, devices: &[String]) -> BTreeMap<String, u64> {
+    let (_, sectors) = diskstats(&text(roots.proc.join("diskstats")));
+    let bytes = |d: &String| Some((d.clone(), sectors.get(d)?.write.saturating_mul(512)));
+    devices.iter().filter_map(bytes).collect()
 }
 
 fn io_stat(data: &str) -> Counters {

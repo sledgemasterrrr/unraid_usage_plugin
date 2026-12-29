@@ -85,8 +85,14 @@ start() {
     if ! kill -0 "$child" 2>/dev/null; then break; fi
   done
   if [[ -z $(running) ]]; then
-    kill -KILL "$child" 2>/dev/null
-    wait "$child" 2>/dev/null
+    for ((i = 0; i < 5; i++)); do
+      kill -KILL "$child" 2>/dev/null || break
+      sleep 0.2
+    done
+    if kill -0 "$child" 2>/dev/null; then
+      echo "Usage Lens did not start and could not be ended (process $child)."
+      return 1
+    fi
     clean_up
     echo "Usage Lens did not start. See the system log for the reason."
     return 1
@@ -95,7 +101,7 @@ start() {
 }
 
 stop() {
-  local id signal i
+  local id signal i tries=20 # 4 seconds to save the history
   id=$(running)
   if [[ -z $id ]]; then
     echo "Usage Lens is not running."
@@ -104,7 +110,7 @@ stop() {
   # KILL is safe: it only ever reads, and its history survives an interrupted save.
   for signal in TERM KILL; do
     [[ $(running) == "$id" ]] && kill -"$signal" "${id% *}" 2>/dev/null
-    for ((i = 0; i < 20; i++)); do
+    for ((i = 0; i < tries; i++)); do
       if [[ $(running) != "$id" ]]; then
         clean_up
         echo "Usage Lens stopped."
@@ -112,6 +118,7 @@ stop() {
       fi
       sleep 0.2
     done
+    tries=10
   done
   echo "Usage Lens could not be stopped (process ${id% *})."
   return 1
@@ -139,10 +146,10 @@ for fd in "/proc/$$/fd/"*; do
 done
 private_folder || exit 1
 # One at a time: a stop must never overtake a start. The lock is on the folder itself, so
-# there is no lock file. A restart holds it for about 10 seconds at most, so a stop waits longer than that.
+# there is no lock file. A restart holds it for about 9 seconds at most, so a stop waits longer than that.
 exec 9<"$RUN"
 patience=3
-[[ $1 == stop ]] && patience=12
+[[ $1 == stop ]] && patience=11
 if ! flock -w "$patience" 9; then
   if [[ $1 == stop ]]; then stop_without_lock; else echo "Another start or stop is still busy."; fi
   exit 1

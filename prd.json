@@ -151,15 +151,15 @@
       "title": "Moved data is not counted as growth",
       "description": "As a user, I want folder growth to compare complete pictures, so that moving 100 GB between disks does not show as +100 GB.",
       "acceptanceCriteria": [
-        "Moving 64 MB or 100 GB between disks while they are scanned shows no growth in the report",
-        "Real growth far larger than what changed during the scans still shows",
-        "After a mover run, older scans are used only for disks that did not change",
+        "Moving 64 MB or 100 GB between disks around their scans shows no growth, also when other data takes its place or a snapshot keeps it",
+        "A part of a folder that becomes too small to list does not show as a loss",
+        "40 GB of real growth shows while another disk sleeps and 2 GB of other data is written",
         "./check.sh passes",
         "CI is green on the commit"
       ],
       "priority": 10,
       "passes": false,
-      "notes": "Known limit: a move by hand that is replaced by exactly the same amount of other data is not noticed."
+      "notes": ""
     },
     {
       "id": "US-014",

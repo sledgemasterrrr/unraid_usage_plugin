@@ -4,12 +4,12 @@ use crate::broker::{self, Client};
 use crate::config::{Config, Schedule};
 use crate::diagnose::diagnose;
 use crate::docker::{self, Query};
-use crate::history::{History, Range, NOISE};
+use crate::history::{History, Range};
 use crate::library::{self, Scans};
 use crate::model::*;
 use crate::scan::DiskScan;
 use crate::store::{crc32, Cache, Store};
-use crate::telemetry::Telemetry;
+use crate::telemetry::{written, Telemetry};
 use crate::{scan, sys, unraid};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
@@ -80,8 +80,6 @@ pub struct State {
     pub scan: ScanStatus,
     pub docker: DockerState,
     pub live: IoSample,
-    /// When the mover was last seen running.
-    pub mover_seen: Time,
 }
 
 pub struct App {
@@ -110,6 +108,10 @@ fn nap(seconds: u64) {
         }
         std::thread::sleep(Duration::from_secs(1));
     }
+}
+
+fn all_devices(disks: &[Disk]) -> Vec<String> {
+    disks.iter().flat_map(|d| d.devices.clone()).collect()
 }
 
 impl App {
@@ -211,9 +213,6 @@ impl App {
         let parity = if storage.parity_busy { PARITY } else { 0 };
         let mover = if storage.mover_running { MOVER } else { 0 };
         self.hold.store(parity | mover, Relaxed);
-        if storage.mover_running {
-            self.state().mover_seen = now();
-        }
     }
 
     fn sample_space(&self, known: &mut HashMap<String, (u64, u64)>, now: Time) {
@@ -356,23 +355,25 @@ impl App {
         crc32(&names.flat_map(|n| [n, b"\0"]).collect::<Vec<_>>())
     }
 
-    /// Compare folders over time, but only when every disk's part is there. The disks were
-    /// scanned one after the other, so also record how much they changed since: a folder moved
-    /// in between is counted twice or not at all.
+    /// Note the folder sizes of today, to compare them with other days. Only when every disk's
+    /// part is there, and together with how far they can be off.
     fn record_growth(&self) {
         let disks = self.state().storage.disks.clone();
         let free: Vec<u64> = disks
             .iter()
             .map(|d| sys::fs_space(&d.mount).map_or(d.free, |s| s.1))
             .collect();
+        let devices = all_devices(&disks);
+        let written = written(&self.roots, &devices);
+        if devices.is_empty() || disks.iter().any(|d| d.devices.is_empty()) {
+            return;
+        }
         let rules = self.scan_rules();
-        let State {
-            scans,
-            history,
-            mover_seen,
-            ..
-        } = &mut *self.state();
-        let mut uncertain = 0;
+        let State { scans, history, .. } = &mut *self.state();
+        // The disks were scanned one after the other. A folder that moved in between is counted
+        // twice or not at all. But whatever moves must be written, so the bytes written since the
+        // first of these scans limit the error. Free space covers what is not yet on disk.
+        let (mut moved, mut changed, mut folded) = (0u64, 0u64, 0u64);
         let mut identities = Vec::new();
         for (disk, free) in disks.iter().zip(free) {
             let Some(scan) = scans.get(&disk.name) else {
@@ -381,22 +382,28 @@ impl App {
             if scan.incomplete || scan.unreadable > 0 || scan.rules != rules {
                 return;
             }
-            let changed = scan.free.abs_diff(free);
-            // The mover empties a disk that others fill up again, so free space says too little.
-            let started = scan.finished - scan.seconds as Time;
-            if started <= *mover_seen && changed >= NOISE {
-                return;
-            }
-            uncertain += changed;
+            folded += scan.fold;
             identities.push(scan.identity);
+            let same =
+                |d: &String| written.contains_key(d) && written.get(d) == scan.written.get(d);
+            if free == scan.free && disk.devices.iter().all(same) {
+                continue; // nothing came or went, so it does not matter how old this scan is
+            }
+            let since_scan = |d| written.get(d)?.checked_sub(*scan.written.get(d)?);
+            let Some(bytes) = devices.iter().map(since_scan).sum::<Option<u64>>() else {
+                return; // a device was exchanged, or the kernel does not count it
+            };
+            moved = moved.max(bytes);
+            changed += scan.free.abs_diff(free);
         }
+        // Far above the possible error, so that what is shown is also about right.
+        let smallest = moved.max(changed).saturating_mul(4).saturating_add(folded);
         identities.sort_unstable();
         let mut key = rules.to_le_bytes().to_vec();
         key.extend(identities.iter().flat_map(|i| i.to_le_bytes()));
         let sizes = library::folder_sizes(scans, GROWTH_FLOOR);
         let (at, offset_at) = (now(), &sys::utc_offset);
-        let rules = crc32(&[&key]);
-        history.record_folders(at, offset_at, sizes, GROWTH_FLOOR, rules, uncertain);
+        history.record_folders(at, offset_at, sizes, GROWTH_FLOOR, crc32(&[&key]), smallest);
     }
 
     /// Whether this disk may be read now. Decided from Unraid's current state each time, because
@@ -455,10 +462,12 @@ impl App {
         let mut gate = |progress: &scan::Progress| self.wait_for_quiet(name, progress, wake);
         // From before the scan, so that changes during the scan are noticed too.
         let free = sys::fs_space(&disk.mount).map_or(0, |s| s.1);
+        let written = written(&self.roots, &all_devices(&self.state().storage.disks));
         let Some(mut result) = scan::scan(&disk.mount, now(), &options, &mut gate) else {
             return ScanResult::Failed;
         };
         result.free = free;
+        result.written = written;
         result.identity = disk.identity;
         result.rules = self.scan_rules();
         self.state().scans.insert(name.to_owned(), Arc::new(result));
@@ -727,6 +736,7 @@ fn log_bytes(id: &ContainerId) -> u64 {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
 
@@ -764,86 +774,181 @@ mod tests {
             free: disk.free,
             identity: disk.identity,
             rules: app.scan_rules(),
+            fold: scan::FOLD_BYTES,
             ..DiskScan::default()
         })
     }
 
-    /// Yesterday `media` had 100 GB, all on disk1, and everything was scanned.
-    fn app_with_a_yesterday() -> App {
-        let app = App::new(Config::default(), Roots::default(), History::default());
-        let disks = [disk("disk1", 1, 500 * GB), disk("disk2", 2, 500 * GB)];
-        for (disk, media) in disks.iter().zip([100 * GB, 0]) {
-            let scan = scan_of(&app, disk, media);
-            app.state().scans.insert(disk.name.clone(), scan);
+    /// A server with two disks. Yesterday `media` had 100 GB, all on disk1.
+    struct Server {
+        app: App,
+        proc: PathBuf,
+        written: [u64; 2],
+    }
+
+    impl Server {
+        fn new(name: &str) -> Self {
+            let name = format!("usagelens-{name}-{}", std::process::id());
+            let proc = std::env::temp_dir().join(name);
+            std::fs::create_dir_all(&proc).unwrap();
+            let roots = Roots {
+                proc: proc.clone(),
+                ..Roots::default()
+            };
+            let app = App::new(Config::default(), roots, History::default());
+            let mut server = Self {
+                app,
+                proc,
+                written: [900 * GB; 2],
+            };
+            server.write(0, 0);
+            let mut disks = [disk("disk1", 1, 500 * GB), disk("disk2", 2, 500 * GB)];
+            disks[1].devices = vec!["sdc".into()];
+            server.app.state().storage.disks = disks.to_vec();
+            server.scan(0, 100 * GB);
+            server.scan(1, 0);
+            server.app.record_growth();
+            server.app.state().history.age_folders(86_400);
+            server
         }
-        app.state().storage.disks = disks.to_vec();
-        app.record_growth();
-        app.state().history.age_folders(86_400);
-        app
+
+        fn write(&mut self, disk: usize, bytes: u64) {
+            self.written[disk] += bytes;
+            let line = |name, bytes| format!("8 0 {name} 1 1 1 1 1 1 {} 1\n", bytes / 512);
+            let text = line("sdb", self.written[0]) + &line("sdc", self.written[1]);
+            std::fs::write(self.proc.join("diskstats"), text).unwrap();
+            if let Some(disk) = self.app.state().storage.disks.get_mut(disk) {
+                disk.free -= bytes;
+            }
+        }
+
+        fn delete(&mut self, disk: usize, bytes: u64) {
+            self.app.state().storage.disks[disk].free += bytes;
+        }
+
+        /// Scan a disk on which `media` has this many bytes now.
+        fn scan(&self, disk: usize, media: u64) {
+            let disks = self.app.state().storage.disks.clone();
+            let mut scan = scan_of(&self.app, &disks[disk], media);
+            Arc::make_mut(&mut scan).written = written(&self.app.roots, &all_devices(&disks));
+            let name = disks[disk].name.clone();
+            self.app.state().scans.insert(name, scan);
+        }
+
+        /// What the page shows for `media`; `None` if nothing can be compared.
+        fn growth(&self) -> Option<Vec<i64>> {
+            self.app.record_growth();
+            let range = Range {
+                from: now() - 86_400,
+                to: now() + 1,
+            };
+            let growth = self.app.state().history.folder_growth(range)?;
+            Some(growth.rows.into_iter().map(|row| row.2).collect())
+        }
     }
 
-    fn rescan(app: &App, disk: &Disk, media: u64) {
-        let scan = scan_of(app, disk, media);
-        app.state().scans.insert(disk.name.clone(), scan);
-    }
-
-    /// What the page shows for `media`; `None` if nothing can be compared.
-    fn growth(app: &App) -> Option<Vec<i64>> {
-        let range = Range {
-            from: now() - 86_400,
-            to: now() + 1,
-        };
-        let growth = app.state().history.folder_growth(range)?;
-        Some(growth.rows.into_iter().map(|(_, _, delta)| delta).collect())
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.proc);
+        }
     }
 
     #[test]
     fn data_moved_between_disks_is_not_growth() {
-        for moved in [GB / 16, 100 * GB] {
-            let app = app_with_a_yesterday();
-            // Moved from disk1 to disk2 after disk1 was scanned and before disk2 was.
-            let after = [
-                disk("disk1", 1, 500 * GB + moved),
-                disk("disk2", 2, 500 * GB - moved),
-            ];
-            app.state().storage.disks = after.to_vec();
-            rescan(&app, &after[1], moved);
-            app.record_growth();
-            assert_eq!(growth(&app), Some(vec![]));
-            // Real growth that is far larger still shows, once disk1 was scanned as well.
-            rescan(&app, &after[0], 150 * GB);
-            app.record_growth();
-            assert_eq!(growth(&app), Some(vec![50 * GB as i64 + moved as i64]));
+        // How much was moved, and how much else was then saved in its place.
+        let cases = [
+            (GB / 16, 0),
+            (100 * GB, 0),
+            (100 * GB, 80 * GB),
+            (100 * GB, 100 * GB),
+        ];
+        for (moved, refilled) in cases {
+            let mut server = Server::new("moved");
+            server.scan(0, 100 * GB);
+            server.write(1, moved);
+            server.delete(0, moved);
+            server.write(0, refilled);
+            server.scan(1, moved);
+            assert_eq!(server.growth(), Some(vec![]), "{moved} {refilled}");
+            // A scan of the other disk completes the picture.
+            server.scan(0, 100 * GB - moved);
+            server.write(0, 5 * GB);
+            assert_eq!(server.growth(), Some(vec![]), "{moved} {refilled}");
         }
     }
 
     #[test]
-    fn growth_shows_although_the_disks_were_in_use() {
-        let app = app_with_a_yesterday();
-        rescan(&app, &disk("disk1", 1, 460 * GB), 140 * GB);
-        app.state().storage.disks[0].free = 458 * GB;
-        app.record_growth();
-        assert_eq!(growth(&app), Some(vec![40 * GB as i64]));
+    fn a_part_that_became_too_small_to_list_is_not_a_loss() {
+        let server = Server::new("folded");
+        // `media/tv` is mostly on disk2. The part on disk1 is listed only while it is large.
+        let scan = |parts: [u64; 2]| {
+            for (disk, bytes) in parts.into_iter().enumerate() {
+                server.scan(disk, 100 * GB + bytes);
+                let tv = scan::Folder {
+                    name: "tv".into(),
+                    bytes,
+                    ..scan::Folder::default()
+                };
+                let scans = &mut server.app.state().scans;
+                let scan = scans.get_mut(["disk1", "disk2"][disk]).unwrap();
+                if bytes >= scan::FOLD_BYTES {
+                    Arc::make_mut(scan).root.children[0].children.push(tv);
+                }
+            }
+        };
+        const MB: u64 = 1 << 20;
+        scan([96 * MB, 100 * GB]);
+        server.app.record_growth();
+        server.app.state().history.age_folders(86_400);
+        scan([32 * MB, 100 * GB + 64 * MB]);
+        assert_eq!(server.growth(), Some(vec![]));
     }
 
     #[test]
-    fn a_mover_between_two_scans_makes_them_useless() {
-        let app = app_with_a_yesterday();
-        rescan(&app, &disk("disk1", 1, 500 * GB), 100 * GB);
-        app.state().mover_seen = now();
-        app.state().storage.disks[0].free = 499 * GB;
-        app.record_growth();
-        assert_eq!(growth(&app), None);
+    fn a_snapshot_that_keeps_the_moved_data_changes_nothing() {
+        let mut server = Server::new("snapshot");
+        server.scan(0, 100 * GB);
+        server.write(1, 100 * GB);
+        server.write(0, 1 << 20); // the source stays as full as it was
+        server.scan(1, 100 * GB);
+        assert_eq!(server.growth(), Some(vec![]));
+    }
+
+    #[test]
+    fn real_growth_shows_although_the_disks_are_in_use() {
+        let mut server = Server::new("busy");
+        server.write(0, 40 * GB);
+        server.scan(0, 140 * GB);
+        server.write(0, 2 * GB);
+        // disk2 slept since yesterday: its old scan is still right.
+        assert_eq!(server.growth(), Some(vec![40 * GB as i64]));
+    }
+
+    #[test]
+    fn a_disk_that_was_used_since_its_scan_hides_smaller_changes() {
+        let mut server = Server::new("stale");
+        server.write(1, 30 * GB);
+        server.write(0, 40 * GB);
+        server.scan(0, 140 * GB);
+        assert_eq!(server.growth(), Some(vec![]));
     }
 
     #[test]
     fn a_replaced_disk_is_not_a_loss_of_folders() {
-        let app = app_with_a_yesterday();
-        let new = disk("disk1", 3, 500 * GB);
-        app.state().storage.disks[0] = new.clone();
-        rescan(&app, &new, 0);
-        app.record_growth();
-        assert_eq!(growth(&app), None);
+        let server = Server::new("replaced");
+        server.app.state().storage.disks[0].identity = 3;
+        server.scan(0, 0);
+        assert_eq!(server.growth(), None);
+    }
+
+    #[test]
+    fn without_write_counters_nothing_is_claimed() {
+        let mut server = Server::new("uncounted");
+        server.write(0, 40 * GB);
+        server.scan(0, 140 * GB);
+        server.write(0, GB);
+        std::fs::write(server.proc.join("diskstats"), "").unwrap();
+        assert_eq!(server.growth(), None);
     }
 
     #[test]

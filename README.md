@@ -25,7 +25,7 @@ Usage Lens is an Unraid plugin that shows what is using your storage, which cont
 - **Overview:** history graphs of space used, data added and removed, and disk traffic, plus the folders that changed most.
 - **Containers:** which ones read and write the most, split into cache, array, docker.img and user shares, over the same time ranges.
 - **Folders:** what is inside each share, largest first.
-- **Find big files:** everything above 10 GB, 20 GB or any size you type, filtered by name, folder, disk or age.
+- **Find big files:** everything above 10 GB, 20 GB or another size you type (from 100 MB, which you can change), filtered by name, folder, disk or age.
 - **Docker health:** how full docker.img is, what fills it, and which container writes to a path you did not map, with steps to fix it.
 
 <details>
@@ -75,22 +75,22 @@ Totals start counting when you install it. There is no history from before that.
 
 ## Why it cannot damage your server
 
-- **The Linux kernel enforces it.** When it starts, the program gives up root and asks the kernel to block every call that could change, delete or run something. This cannot be undone while it runs.
-- **It tests its own lock.** If a test fails, it stops.
-- **Docker is kept apart.** A separate process talks to Docker. It can send five fixed read requests and cannot open files.
+- **The Linux kernel enforces it.** When it starts, the program gives up root and asks the kernel to block every call that could change or delete files or start programs. This cannot be undone while it runs.
+- **It tests its own lock.** If the test fails, it does not start.
+- **Docker is kept apart.** A separate process talks to Docker. It cannot open files, and its small, reviewed code knows only five fixed read requests. The kernel cannot check that last part, because it does not understand Docker requests.
 - **It writes only its own files:** two small history files, and the last scan results, which it keeps in RAM.
 
 One limit to know: like every Unraid plugin, its install and service scripts run as root. They touch only Usage Lens files.
 
 ## How it spares your disks
 
-| What | How often | Disk reads |
+| What | How often, unless you change it | Disk reads |
 |---|---|---|
 | Free space | every 5 minutes | none, the kernel already knows it |
 | Container and disk traffic | every minute | none, the kernel already counts it |
 | Folder sizes | once a day, at a time you choose | file names and sizes, never contents |
-| Docker sizes | every 6 hours | only the disk that holds Docker |
-| Saving history | every 6 hours | none; one small write to the flash drive |
+| Docker sizes | every 6 hours, or when you ask | only the disk that holds Docker |
+| Saving history | every 6 hours, and when it stops | none; one small write to the flash drive |
 
 Scans run at the lowest disk priority, wait for parity checks and the mover, and skip sleeping disks. Searches use the last scan, so they do not touch your disks.
 
@@ -99,6 +99,7 @@ Scans run at the lowest disk priority, wait for parity checks and the mover, and
 - **Added and removed** come from comparing free space every 5 minutes. A file added and deleted within the same 5 minutes does not show.
 - **≈ is an estimate.** Unraid handles `/mnt/user` itself, so the kernel cannot say which container caused that traffic. Usage Lens divides the measured total between containers that had files open there. You can turn this off.
 - **Folder sizes** are as old as the last scan of each disk.
+- **Folders that changed most** needs complete scans of all disks from two days. Changes that could be an effect of moving files between disks during a scan are left out.
 
 ## What it is made with
 
@@ -106,7 +107,7 @@ Scans run at the lowest disk priority, wait for parity checks and the mover, and
 - **seccomp**, the Linux kernel feature behind the read-only lock.
 - **PHP** for a tiny bridge to the Unraid page, and **plain JavaScript** for the pages and graphs.
 
-Every change is tested automatically: unit tests, the lock on a real Linux kernel, and a full run with real disks and Docker that checks nothing on the disks changed. The badge at the top shows the latest result.
+Every version is tested automatically: unit tests, the lock on a real Linux kernel, and a full run with real disks and Docker. That run checks that no name, size, owner or date on the disks changed, and that searching reads nothing from them. The badge at the top shows the latest result.
 
 ## Build it yourself
 

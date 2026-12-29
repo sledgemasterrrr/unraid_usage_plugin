@@ -13,7 +13,7 @@ const DAY: i64 = 86_400;
 /// Two days of 5-minute points, 40 days of hours, 5 years of days.
 const KEEP: [usize; 3] = [576, 960, 1830];
 /// Smaller wobbles are filesystem bookkeeping, not user data. They are carried over, not lost.
-pub(crate) const NOISE: u64 = 4 << 20;
+const NOISE: u64 = 4 << 20;
 const MAX_FOLDERS_PER_DAY: usize = 300;
 
 /// Index into `History::names`.
@@ -87,9 +87,8 @@ struct FolderDay {
     floor: u64,
     /// Identifies the disks scanned and what was left out. Days that differ cannot be compared.
     rules: u32,
-    /// How many bytes came or went while the disks were scanned one after the other. A folder
-    /// that moved in between is counted twice or not at all, so sizes can be off by this much.
-    uncertain: u64,
+    /// Changes below this may be an effect of how the disks were scanned.
+    smallest: u64,
     bytes: Vec<(NameId, u64)>,
 }
 
@@ -310,12 +309,11 @@ impl History {
         mut folders: Vec<(String, u64)>,
         mut floor: u64,
         rules: u32,
-        uncertain: u64,
+        smallest: u64,
     ) {
         let start = bucket_start(2, at, offset_at);
-        let better =
-            |d: &FolderDay| d.start == start && d.rules == rules && d.uncertain < uncertain;
-        if uncertain > floor && self.folders.back().is_some_and(better) {
+        let better = |d: &FolderDay| d.start == start && d.rules == rules && d.smallest < smallest;
+        if smallest > floor && self.folders.back().is_some_and(better) {
             return;
         }
         folders.sort_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
@@ -334,7 +332,7 @@ impl History {
             start,
             floor,
             rules,
-            uncertain,
+            smallest,
             bytes,
         });
         while self.folders.len() > KEEP[2] {
@@ -478,8 +476,9 @@ pub struct Growth {
     pub from: Time,
     pub to: Time,
     /// (folder, size now or `None` if it became too small to list, change). When one of the
-    /// two sizes is not known exactly, the change is the smallest it can have been.
-    pub rows: Vec<(String, Option<u64>, i64)>,
+    /// two sizes is not known exactly, the change is the smallest it can have been, and the last
+    /// value is true.
+    pub rows: Vec<(String, Option<u64>, i64, bool)>,
     /// Folders below this size are not listed.
     pub floor: u64,
     /// Smaller changes are left out, because files came and went during the scans.
@@ -634,8 +633,7 @@ impl History {
         if first.start >= last.start || first.rules != last.rules {
             return None;
         }
-        // Show a change only if it is far larger than what may be an effect of timing.
-        let smallest = NOISE.max(4 * (first.uncertain + last.uncertain));
+        let smallest = NOISE.max(first.smallest.saturating_add(last.smallest));
         let old: BTreeMap<_, _> = first.bytes.iter().copied().collect();
         let new: BTreeMap<_, _> = last.bytes.iter().copied().collect();
         let mut rows: Vec<_> = old
@@ -649,11 +647,12 @@ impl History {
                     (Some(&before), None) => -(before.saturating_sub(last.floor) as i64),
                     (None, now) => now?.saturating_sub(first.floor) as i64,
                 };
-                Some((self.name(*id).to_owned(), now, delta))
+                let at_least = now.is_none() || !old.contains_key(id);
+                Some((self.name(*id).to_owned(), now, delta, at_least))
             })
-            .filter(|(_, _, delta)| delta.unsigned_abs() >= smallest)
+            .filter(|row| row.2.unsigned_abs() >= smallest)
             .collect();
-        rows.sort_by_key(|(_, _, delta)| std::cmp::Reverse(delta.unsigned_abs()));
+        rows.sort_by_key(|row| std::cmp::Reverse(row.2.unsigned_abs()));
         Some(Growth {
             from: first.start,
             to: last.start,
@@ -909,10 +908,13 @@ mod tests {
             0,
         );
         let rows = h.folder_growth(all()).unwrap().rows;
-        assert_eq!(rows[0], ("media".into(), Some(14 * GB), 4 * GB as i64));
+        assert_eq!(
+            rows[0],
+            ("media".into(), Some(14 * GB), 4 * GB as i64, false)
+        );
         // Neither is known to have been empty on the other day, only below 1 GB.
-        assert!(rows.contains(&("gone".into(), None, -2 * GB as i64)));
-        assert!(rows.contains(&("new".into(), Some(2 * GB), GB as i64)));
+        assert!(rows.contains(&("gone".into(), None, -2 * GB as i64, true)));
+        assert!(rows.contains(&("new".into(), Some(2 * GB), GB as i64, true)));
     }
 
     #[test]

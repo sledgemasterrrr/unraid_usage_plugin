@@ -106,10 +106,11 @@ entries go first and the page says so.
 
 Disks are recognised by a checksum of Unraid's disk id, not by name or size, so a replacement starts
 with a clean slate. Folder growth is recorded only when every disk has a complete scan of the same set
-of disks. The disks are scanned one after the other, so each record also holds how much free space
-changed since each scan began, and only changes at least four times that size are shown. Scans from
-before a mover run are used only for disks that did not change. Not noticed: a folder moved away by hand
-between two scans while other files of exactly the same size take its place.
+of disks. The disks are scanned one after the other, so a folder that moves in between is counted twice or not at
+all. Free space cannot reveal that, because other files may take its place. But whatever moves must be
+written, so the kernel's count of bytes written since the first of these scans limits the error. Only
+changes of at least four times that are shown. A disk without a single write since its scan
+counts as up to date, however old the scan is. These counters and the kept scans both end with a reboot.
 
 ## 6. Diagnostics
 

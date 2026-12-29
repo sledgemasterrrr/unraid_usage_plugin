@@ -7,7 +7,7 @@
 use crate::model::Time;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
@@ -72,8 +72,12 @@ pub struct DiskScan {
     pub incomplete: bool,
     pub finished: Time,
     pub seconds: u64,
+    /// Folders below this size were added to their parent.
+    pub fold: u64,
     /// The disk's free space just before the scan, to tell later how much changed since.
     pub free: u64,
+    /// Bytes written to every device of every data disk until just before the scan.
+    pub written: BTreeMap<String, u64>,
     /// [`Disk::identity`](crate::model::Disk::identity) of what was scanned.
     pub identity: u32,
     /// Identifies what was left out on request.
@@ -411,7 +415,9 @@ impl Walk<'_> {
             incomplete: self.incomplete,
             finished: now + seconds as Time,
             seconds,
+            fold: self.fold,
             free: 0,
+            written: BTreeMap::new(),
             identity: 0,
             rules: 0,
         }

@@ -36,7 +36,7 @@ mkdir -p /mnt/disk1/media/tv /mnt/cache/appdata/app "/mnt/disk1/we ird"
 btrfs -q subvolume create /mnt/cache/domains
 fallocate -l 300M /mnt/disk1/media/tv/show.mkv
 fallocate -l 150M /mnt/cache/domains/vm.img
-head -c 1M /dev/urandom > /mnt/disk1/media/real.bin
+head -c 1M /dev/urandom | tee /mnt/disk1/media/real.bin > /mnt/cache/appdata/app/real.bin
 truncate -s 20G /mnt/disk1/media/sparse.img
 printf 'x' > "/mnt/disk1/we ird/<img src=x onerror=alert(1)>.txt"
 printf 'x' > "$(printf '/mnt/disk1/media/bad\xff\nname')"
@@ -149,8 +149,9 @@ step "searching and measuring read nothing from the disks"
 sectors_read() { awk '{print $3}' "/sys/block/$(loop_of /mnt/disk1)/stat" "/sys/block/$(loop_of /mnt/cache)/stat" | paste -sd ' '; }
 sync; echo 3 > /proc/sys/vm/drop_caches; sleep 1
 reads_idle=$(sectors_read)
-dd if=/mnt/disk1/media/real.bin of=/dev/null bs=1M iflag=direct status=none # the counter must move
-[[ $(sectors_read) != "$reads_idle" ]] || fail "the sector counters do not work, so this would test nothing"
+for f in /mnt/disk1/media/real.bin /mnt/cache/appdata/app/real.bin; do dd if=$f of=/dev/null bs=1M iflag=direct status=none; done
+read -r disk1_idle cache_idle <<<"$reads_idle"; read -r disk1_now cache_now <<<"$(sectors_read)"
+((disk1_now > disk1_idle && cache_now > cache_idle)) || fail "the sector counters do not work, so this would test nothing"
 echo 3 > /proc/sys/vm/drop_caches
 reads_before=$(sectors_read)
 for ((i = 0; i < 20; i++)); do
@@ -204,16 +205,18 @@ for trap in link hardlink folder text numbers blank; do
   mkdir -m 700 /var/run/usagelens; echo precious > "$work/precious"
   case $trap in
     link) ln -s "$work/precious" /var/run/usagelens/usagelens.pid; ln -s "$work/precious" /var/run/usagelens/lock ;;
-    hardlink) echo precious > /var/run/precious; ln /var/run/precious /var/run/usagelens/lock; mkdir /var/run/usagelens/usagelens.pid ;;
+    hardlink) echo 123 > /var/run/precious; ln /var/run/precious /var/run/usagelens/usagelens.pid ;;
     folder) mkdir /var/run/usagelens/usagelens.pid ;;
     text) echo notes > /var/run/usagelens/usagelens.pid ;;
     numbers) printf '123\n456\n' > /var/run/usagelens/usagelens.pid ;;
     blank) printf '\n\n' > /var/run/usagelens/usagelens.pid ;;
   esac
+  planted() { stat -c '%F %i %h %s %Y' /var/run/usagelens/usagelens.pid; [[ ! -f /var/run/usagelens/usagelens.pid ]] || od -c /var/run/usagelens/usagelens.pid; }
+  planted=$(planted)
   ! "$rc" start || fail "started over a planted $trap"
   ! pgrep -x usagelensd || fail "left a process behind"
-  [[ $(cat "$work/precious") == precious && $(cat /var/run/precious 2>/dev/null || echo precious) == precious ]] || fail "changed the target of a $trap"
-  case $trap in text | numbers | blank) [[ -s /var/run/usagelens/usagelens.pid ]] || fail "removed a file that is not ours" ;; esac
+  [[ $(cat "$work/precious") == precious && $(cat /var/run/precious 2>/dev/null || echo 123) == 123 ]] || fail "changed the target of a $trap"
+  [[ $(planted) == "$planted" ]] || fail "changed or removed a planted $trap"
   rm -r /var/run/usagelens
 done
 exec 7</mnt/disk1
