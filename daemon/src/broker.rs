@@ -12,6 +12,8 @@ use std::time::Duration;
 
 const SOCKET: &str = "/var/run/docker.sock";
 const MAX_REPLY: u64 = 16 << 20;
+/// Our own process is gone, which says nothing about Docker.
+pub const GONE: &str = "Docker broker is gone";
 /// Measuring one large container can take minutes with btrfs or ZFS.
 const TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -78,7 +80,7 @@ impl Client {
 
     /// Send one query and return the decoded HTTP body.
     pub fn ask(&mut self, query: &Query) -> Result<Vec<u8>, String> {
-        let gone = |e: io::Error| format!("Docker broker is gone: {e}");
+        let gone = |e: io::Error| format!("{GONE}: {e}");
         self.broker.write_all(&query.encode()).map_err(gone)?;
         let mut head = [0; 5];
         self.broker.read_exact(&mut head).map_err(gone)?;

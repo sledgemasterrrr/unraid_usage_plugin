@@ -148,3 +148,7 @@ Started: 2026-12-28
   - After renaming anything that several languages share, search the whole repository for the old name before committing.
   - A server in trouble may refuse new threads. Start whatever the emergency path needs at the beginning.
 ---
+## 2026-12-29 - US-020 (third review round)
+- Codex: RELEASE. Added: if the process that asks Docker for the guard dies, that ends us too, after 90 s.
+- Not changed: two settings pages applied in the same instant could combine an old Yes with a new time. The result is only that Usage Lens starts.
+---

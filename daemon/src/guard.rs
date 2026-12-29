@@ -5,7 +5,7 @@
 //! for minutes with measuring one container.
 
 use crate::app::nap;
-use crate::broker::{Client, DockerId};
+use crate::broker::{Client, DockerId, GONE};
 use crate::docker::Query;
 use crate::store::OffSwitch;
 use crate::sys;
@@ -44,6 +44,8 @@ struct Signs {
     asked: Option<(DockerId, Instant)>,
     /// Which Docker answered last, and when it did so first.
     known: Option<(DockerId, Instant)>,
+    /// Since when we cannot ask Docker any more. Without that, nobody would notice a hang.
+    blind: Option<Instant>,
 }
 
 impl Signs {
@@ -62,7 +64,7 @@ impl Signs {
             Some(Hang::Server)
         } else if docker {
             Some(Hang::Docker)
-        } else if too_long(self.main) {
+        } else if too_long(self.main) || self.blind.is_some_and(too_long) {
             Some(Hang::Ourselves)
         } else {
             None
@@ -76,6 +78,7 @@ impl Default for Guard {
             main: Instant::now(),
             asked: None,
             known: None,
+            blind: None,
         };
         Self {
             signs: Mutex::new(signs),
@@ -109,10 +112,15 @@ impl Guard {
         while !sys::stopping() {
             if let Some(id) = docker() {
                 self.signs().asked = Some((id, Instant::now()));
-                if client.ask(&Query::Containers).is_ok() {
+                let answer = client.ask(&Query::Containers);
+                if answer.is_ok() {
                     self.docker_answered(Some(id));
                 }
                 self.signs().asked = None;
+                if answer.is_err_and(|e| e.starts_with(GONE)) {
+                    self.signs().blind = Some(Instant::now());
+                    return;
+                }
             }
             nap(every);
         }
@@ -187,6 +195,7 @@ mod tests {
                 main: at(main),
                 asked: asked.map(|(id, t)| (id, at(t))),
                 known: known.map(|(id, t)| (id, at(t))),
+                blind: None,
             };
             Some((second, signs.hanging(at(second), at(second - 1))?))
         })
@@ -223,10 +232,24 @@ mod tests {
             main: start,
             asked: Some((ONE, start)),
             known: Some((ONE, start)),
+            blind: None,
         };
         assert_eq!(signs.hanging(after(89), start), None);
         // Nothing else could answer us meanwhile either.
         assert_eq!(signs.hanging(after(90), start), Some(Hang::Server));
+    }
+
+    #[test]
+    fn losing_the_connection_for_asking_docker_counts_as_our_own_failure() {
+        let guard = Guard::default();
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        drop(theirs);
+        guard.probe_docker(Client::new(ours), || Some(ONE), 0);
+        let mut signs = *guard.signs();
+        let end = signs.blind.unwrap() + LIMIT;
+        signs.main = end;
+        assert_eq!(signs.hanging(end - Duration::from_secs(1), end), None);
+        assert_eq!(signs.hanging(end, end), Some(Hang::Ourselves));
     }
 
     #[test]

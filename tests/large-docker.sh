@@ -127,7 +127,7 @@ wait $pid || fail "bad exit code"
 echo "ended after $took s"
 [[ $(cat "$work/data/off-switch.txt") == "Usage Lens off switch: 1" ]] || fail "did not note why"
 rm -f "$sock"
-code=0; timeout 20 "$bin" --data "$work/data" --socket "$sock" --emhttp "$work/emhttp" 2>>"$work/log" || code=$?
+code=0; timeout -k 5 20 "$bin" --data "$work/data" --socket "$sock" --emhttp "$work/emhttp" 2>>"$work/log" || code=$?
 ((code == 1)) || fail "started again, or ended for another reason: $code"
 rm -f "$work/data/off-switch.txt" "$sock"
 "$bin" --data "$work/data" --socket "$sock" --emhttp "$work/emhttp" 2>>"$work/log" & pid=$!
