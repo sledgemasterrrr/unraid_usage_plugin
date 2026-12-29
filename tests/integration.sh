@@ -47,6 +47,7 @@ type="Parity"
 status="DISK_OK"
 ["disk1"]
 name="disk1"
+id="TESTDISK_AAA"
 device="$(loop_of /mnt/disk1)"
 type="Data"
 status="DISK_OK"
@@ -59,6 +60,7 @@ fsFree="1000000"
 rotational="1"
 ["cache"]
 name="cache"
+id="TESTDISK_BBB"
 device="$(loop_of /mnt/cache)"
 type="Cache"
 status="DISK_OK"
@@ -114,6 +116,7 @@ ls -l "/proc/$pid/fd" "/proc/$broker/fd"
 echo "stderr" > /mnt/disk1/handed-over
 before=$(fingerprint)
 "$bin" --data "$work/nothing" 2>>/mnt/disk1/handed-over && fail "started without a data folder"
+"$bin" --typo 2>>/mnt/disk1/handed-over && fail "accepted a wrong argument"
 [[ $(fingerprint) == "$before" ]] || fail "wrote messages into a file on a disk"
 
 step "folder scan and search"
@@ -192,16 +195,18 @@ ln -s "$work/elsewhere" /var/run/usagelens
 ! "$rc" start || fail "followed a planted link"
 [[ $(stat -c %a "$work/elsewhere") == 755 && $(cat "$work/elsewhere/usagelens.pid") == keep ]] || fail "changed the link target"
 rm /var/run/usagelens
-for trap in link hardlink folder; do
+for trap in link hardlink folder text; do
   mkdir -m 700 /var/run/usagelens; echo precious > "$work/precious"
   case $trap in
     link) ln -s "$work/precious" /var/run/usagelens/usagelens.pid; ln -s "$work/precious" /var/run/usagelens/lock ;;
     hardlink) echo precious > /var/run/precious; ln /var/run/precious /var/run/usagelens/lock; mkdir /var/run/usagelens/usagelens.pid ;;
     folder) mkdir /var/run/usagelens/usagelens.pid ;;
+    text) echo notes > /var/run/usagelens/usagelens.pid ;;
   esac
   ! "$rc" start || fail "started over a planted $trap"
   ! pgrep -x usagelensd || fail "left a process behind"
   [[ $(cat "$work/precious") == precious && $(cat /var/run/precious 2>/dev/null || echo precious) == precious ]] || fail "changed the target of a $trap"
+  [[ $trap != text || $(cat /var/run/usagelens/usagelens.pid) == notes ]] || fail "replaced a file that is not ours"
   rm -r /var/run/usagelens
 done
 exec 7</mnt/disk1
@@ -213,6 +218,14 @@ held() { find /proc/[0-9]*/fd -lname '/mnt/disk1' 2>/dev/null | grep .; }
 ends_within 5 held || fail "a disk is kept busy by $(held)"
 "$rc" status; "$rc" restart
 [[ $(pgrep -xc usagelensd) == 2 ]] || fail "restart left something behind"
+# The array stops while a restart hangs on a daemon that does not react.
+kill -STOP "$(cat /var/run/usagelens/usagelens.pid)"
+"$rc" restart & sleep 0.5
+time "$rc" stop || fail "stop gave up during a restart"
+wait
+ends_within 2 pgrep -x usagelensd || fail "a stop during a restart left a daemon behind"
+[[ ! -e /var/run/usagelens/usagelens.pid && ! -e /var/run/usagelens/usagelens.sock ]] || fail "leftovers after stop"
+"$rc" start
 time "$rc" stop
 ends_within 2 pgrep -x usagelensd || fail "still running after stop"
 echo hello > /boot/config/plugins/usagelens/history-a.bin

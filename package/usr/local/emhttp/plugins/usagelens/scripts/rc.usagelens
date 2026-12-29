@@ -17,10 +17,16 @@ private_folder() {
   fi
 }
 
-# Our own leftovers from an unclean stop.
+# Our own leftovers from an unclean stop. Only call this while holding the lock: without it,
+# they may belong to a daemon that is just starting.
 clean_up() {
   local sock=$RUN/usagelens.sock
-  if [[ -L $PIDFILE || ( -e $PIDFILE && ! -f $PIDFILE ) ]]; then return 1; fi
+  if [[ -L $PIDFILE ]]; then return 1; fi
+  if [[ -e $PIDFILE ]]; then
+    # Ours is a plain file with nothing but a number in it, or nothing at all.
+    [[ -f $PIDFILE && $(stat -c '%h' "$PIDFILE") == 1 && $(stat -c '%s' "$PIDFILE") -le 12 ]] || return 1
+    if grep -q '[^0-9]' "$PIDFILE"; then return 1; fi
+  fi
   if [[ -L $sock || ( -e $sock && ! -S $sock ) ]]; then return 1; fi
   rm -f "$PIDFILE" "$sock"
 }
@@ -96,6 +102,18 @@ stop() {
   return 1
 }
 
+# The lock is stuck, which should never happen. End what runs, but leave the files to the
+# lock's owner and do not claim success, because it may still start something.
+stop_without_lock() {
+  local id i
+  for ((i = 0; i < 10; i++)); do
+    id=$(running) && kill -KILL "${id% *}" 2>/dev/null
+    sleep 0.2
+  done
+  echo "Another start or stop is stuck. Usage Lens was ended, but may start again."
+  return 1
+}
+
 if [[ $1 == status ]]; then
   if [[ -n $(running) ]]; then echo "running"; exit 0; else echo "stopped"; exit 1; fi
 fi
@@ -106,10 +124,12 @@ for fd in "/proc/$$/fd/"*; do
 done
 private_folder || exit 1
 # One at a time: a stop must never overtake a start. The lock is on the folder itself, so
-# there is no lock file. A start holds it for half a second, so a stop need not wait long.
+# there is no lock file. A restart holds it for 9 seconds at most, so a stop waits longer than that.
 exec 9<"$RUN"
-if ! flock -w 3 9 && [[ $1 != stop ]]; then
-  echo "Another start or stop is still busy."
+patience=3
+[[ $1 == stop ]] && patience=10
+if ! flock -w "$patience" 9; then
+  if [[ $1 == stop ]]; then stop_without_lock; else echo "Another start or stop is still busy."; fi
   exit 1
 fi
 case "$1" in

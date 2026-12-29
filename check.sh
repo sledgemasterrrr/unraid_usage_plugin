@@ -1,7 +1,7 @@
 #!/bin/bash
 # Every check that must pass before a commit. CI runs this same file.
 # A missing tool is skipped with a warning here, and is a failure in CI.
-# shellcheck disable=SC2329 # the functions are called through run
+# shellcheck disable=SC2317,SC2329 # the functions are called through run
 set -uo pipefail
 cd "$(dirname "$0")" || exit 1
 web=package/usr/local/emhttp/plugins/usagelens
