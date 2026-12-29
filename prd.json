@@ -16,8 +16,8 @@
         "CI is green on the commit"
       ],
       "priority": 1,
-      "passes": false,
-      "notes": "Built. Waiting for a green end-to-end run on the current commit."
+      "passes": true,
+      "notes": "CI on 07f7199: kernel test as root and end-to-end fingerprint of both disks."
     },
     {
       "id": "US-002",
@@ -32,8 +32,8 @@
         "CI is green on the commit"
       ],
       "priority": 2,
-      "passes": false,
-      "notes": "Built. Waiting for a green end-to-end run on the current commit."
+      "passes": true,
+      "notes": "CI on 07f7199: end-to-end run of the service script with races, planted files, a hung daemon and a late one."
     },
     {
       "id": "US-003",
@@ -49,8 +49,8 @@
         "CI is green on the commit"
       ],
       "priority": 3,
-      "passes": false,
-      "notes": "Built. Waiting for a green end-to-end run on the current commit."
+      "passes": true,
+      "notes": "CI on 07f7199: end-to-end run and unit tests. Page viewed with sample data in both themes, not yet inside a real Unraid."
     },
     {
       "id": "US-004",
@@ -66,8 +66,8 @@
         "CI is green on the commit"
       ],
       "priority": 4,
-      "passes": false,
-      "notes": "Built. Waiting for a green end-to-end run on the current commit."
+      "passes": true,
+      "notes": "CI on 07f7199: end-to-end run and unit tests. Page viewed with sample data in both themes, not yet inside a real Unraid."
     },
     {
       "id": "US-005",
@@ -82,8 +82,8 @@
         "CI is green on the commit"
       ],
       "priority": 5,
-      "passes": false,
-      "notes": "Built. Waiting for a green end-to-end run on the current commit."
+      "passes": true,
+      "notes": "CI on 07f7199: end-to-end run and unit tests; the /mnt/user estimate only with made-up counters. Page viewed with sample data in both themes, not yet inside a real Unraid."
     },
     {
       "id": "US-006",
@@ -99,8 +99,8 @@
         "CI is green on the commit"
       ],
       "priority": 6,
-      "passes": false,
-      "notes": "Built. Waiting for a green end-to-end run on the current commit."
+      "passes": true,
+      "notes": "CI on 07f7199: end-to-end run with real containers. Page viewed with sample data in both themes, not yet inside a real Unraid."
     },
     {
       "id": "US-007",
@@ -112,8 +112,8 @@
         "CI is green on the commit"
       ],
       "priority": 7,
-      "passes": false,
-      "notes": ""
+      "passes": true,
+      "notes": "CI on 07f7199: end-to-end run, with a control that proves the counters move."
     },
     {
       "id": "US-008",
@@ -126,8 +126,8 @@
         "CI is green on the commit"
       ],
       "priority": 8,
-      "passes": false,
-      "notes": ""
+      "passes": true,
+      "notes": "CI on 07f7199: tests/web.test.js."
     },
     {
       "id": "US-012",
@@ -143,8 +143,8 @@
         "CI is green on the commit"
       ],
       "priority": 9,
-      "passes": false,
-      "notes": ""
+      "passes": true,
+      "notes": "CI on 07f7199: end-to-end run."
     },
     {
       "id": "US-013",
@@ -158,8 +158,8 @@
         "CI is green on the commit"
       ],
       "priority": 10,
-      "passes": false,
-      "notes": "Known limit, labelled as an estimate on the page: data copied before the scans and swapped in by renaming between them."
+      "passes": true,
+      "notes": "CI on 07f7199: unit tests. Known limit, labelled as an estimate on the page: data copied before the scans and swapped in by renaming between them."
     },
     {
       "id": "US-014",
@@ -175,8 +175,8 @@
         "CI is green on the commit"
       ],
       "priority": 11,
-      "passes": false,
-      "notes": ""
+      "passes": true,
+      "notes": "CI on 07f7199: unit tests."
     },
     {
       "id": "US-015",
@@ -189,8 +189,8 @@
         "CI is green on the commit"
       ],
       "priority": 12,
-      "passes": false,
-      "notes": ""
+      "passes": true,
+      "notes": "CI on 07f7199: daemon/tests/arguments.rs and end-to-end run."
     },
     {
       "id": "US-016",
@@ -204,8 +204,8 @@
         "CI is green on the commit"
       ],
       "priority": 13,
-      "passes": false,
-      "notes": "Refresh in a hidden browser tab was changed but cannot be tested automatically here."
+      "passes": true,
+      "notes": "CI on 07f7199: end-to-end run for the PID file. The hidden browser tab was checked by Codex with a test harness, not in CI."
     },
     {
       "id": "US-009",
@@ -219,7 +219,7 @@
       ],
       "priority": 14,
       "passes": false,
-      "notes": ""
+      "notes": "Not passed as written: after six rounds Codex still said HOLD for one item, which the lead overruled (see US-013 and progress.txt). Everything else was approved."
     },
     {
       "id": "US-010",
@@ -233,8 +233,8 @@
         "CI is green on the commit"
       ],
       "priority": 15,
-      "passes": false,
-      "notes": ""
+      "passes": true,
+      "notes": "2026.12.28: release run green; install address, XML, SHA256, owners and contents of the published files checked against the tag."
     },
     {
       "id": "US-011",

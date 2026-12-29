@@ -83,3 +83,9 @@ Started: 2026-12-28
 - **Learnings for future iterations:**
   - A list built from scans at different moments cannot be exact. Label it instead of promising it.
 ---
+## 2026-12-28 - US-010
+- Published 2026.12.28 (beta). The downloaded package matches the tag, and the install address works.
+- **Learnings for future iterations:**
+  - A release is a tag like 2026.12.28 on main. CI then tests, builds and publishes. Nothing else is needed.
+  - Next: US-011, a run on a real server. Only a person can do that.
+---
