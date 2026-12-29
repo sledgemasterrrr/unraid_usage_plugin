@@ -102,7 +102,7 @@
         section('Space used', null, chart({ ...base, label: 'Space used over time', area: true, series: [{ name: 'used', color: ADDED, get: p => p.used }] })),
         section('Added and removed', legend(change), chart({ ...base, label: 'Data added and removed over time', series: change }))),
       r.points.length > 0 && section('Disk traffic', legend(traffic), chart({ ...base, height: 160, label: 'Bytes read from and written to disks', series: traffic })),
-      section('Folders that changed most', r.folders && h('span', { class: 'ul-muted ul-small' }, `scan of ${when(r.folders.from, 'date')} compared with ${when(r.folders.to, 'date')}`),
+      section('Folders that changed most', r.folders && h('span', { class: 'ul-muted ul-small' }, `estimate: scan of ${when(r.folders.from, 'date')} compared with ${when(r.folders.to, 'date')}`),
         r.folders && r.folders.rows.length
           ? table([{ name: 'Folder', path: true }, { name: 'Change', right: true }, { name: 'Size now', right: true }], r.folders.rows.slice(0, 12).map(f => [link(f[0], () => { state.path = f[0]; go('folders'); }), (f[3] ? 'at least ' : '') + signed(f[2]), f[1] === null ? 'under ' + bytes(r.folders.floor) : bytes(f[1])]))
           : note(r.folders ? 'No folder changed noticeably between these scans.' : 'This needs complete scans of every disk, sleeping ones too, from two different days with the same disks and settings.'),

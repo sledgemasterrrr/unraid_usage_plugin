@@ -25,7 +25,7 @@ Usage Lens is an Unraid plugin that shows what is using your storage, which cont
 - **Overview:** history graphs of space used, data added and removed, and disk traffic, plus the folders that changed most.
 - **Containers:** which ones read and write the most, split into cache, array, docker.img and user shares, over the same time ranges.
 - **Folders:** what is inside each share, largest first.
-- **Find big files:** everything above 10 GB, 20 GB or another size you type (from 100 MB, which you can change), filtered by name, folder, disk or age.
+- **Find big files:** everything above 10 GB, 20 GB or another size you type (from 100 MB, which you can change; higher if a server has too many to remember), filtered by name, folder, disk or age.
 - **Docker health:** how full docker.img is, what fills it, and which container writes to a path you did not map, with steps to fix it.
 
 <details>
@@ -99,7 +99,7 @@ Scans run at the lowest disk priority, wait for parity checks and the mover, and
 - **Added and removed** come from comparing free space every 5 minutes. A file added and deleted within the same 5 minutes does not show.
 - **≈ is an estimate.** Unraid handles `/mnt/user` itself, so the kernel cannot say which container caused that traffic. Usage Lens divides the measured total between containers that had files open there. You can turn this off.
 - **Folder sizes** are as old as the last scan of each disk.
-- **Folders that changed most** needs complete scans of all disks from two days. Changes that could be an effect of moving files between disks during a scan are left out.
+- **Folders that changed most** needs complete scans of all disks from two days. It is an estimate: changes that could come from files moving between disks during the scans are left out where they can be recognised, but swapping a large folder between disks at that moment can still show up as growth until the next day.
 
 ## What it is made with
 

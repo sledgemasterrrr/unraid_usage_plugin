@@ -159,7 +159,7 @@
       ],
       "priority": 10,
       "passes": false,
-      "notes": ""
+      "notes": "Known limit, labelled as an estimate on the page: data copied before the scans and swapped in by renaming between them."
     },
     {
       "id": "US-014",

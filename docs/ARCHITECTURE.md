@@ -111,6 +111,9 @@ all. Free space cannot reveal that, because other files may take its place. But 
 written, so the kernel's count of bytes written since the first of these scans limits the error. Only
 changes of at least four times that are shown. A disk without a single write since its scan
 counts as up to date, however old the scan is. These counters and the kept scans both end with a reboot.
+The limit does not hold if the data was written before the first scan and only renamed between two
+scans, or if a snapshot keeps a source whose copy was already under way. The list is therefore
+labelled as an estimate. The totals of data added and removed do not depend on scans at all.
 
 ## 6. Diagnostics
 

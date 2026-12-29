@@ -76,3 +76,10 @@ Started: 2026-12-28
   - When a fix fails review twice, look for a quantity that proves the claim, instead of adding another special case.
   - Free space is a net number. It cannot prove that nothing moved. Bytes written can.
 ---
+## 2026-12-28 - US-009, US-013 (sixth review round)
+- Codex: HOLD for one item, everything else passes. Both reproductions need a folder swap between the scans of two disks,
+  with the data written beforehand. The lead overruled it: rare, harmless, gone with the next day's scans. The list is
+  now labelled as an estimate, and README and ARCHITECTURE.md describe the limit.
+- **Learnings for future iterations:**
+  - A list built from scans at different moments cannot be exact. Label it instead of promising it.
+---
