@@ -97,22 +97,28 @@ exec 7>>/mnt/disk1/handed-over 8</mnt/disk1; start; exec 7>&- 8<&-
 for _ in {1..50}; do [[ -S $sock ]] && ask 'GET /status' >/dev/null 2>&1 && break; sleep 0.2; done
 check "answers and reports the lock" '.locked == true' "$(ask 'GET /status')"
 
-step "both processes are locked down"
-broker=$(pgrep -P $pid -x usagelensd || true) # its other child is the shell that copies the log
-[[ $broker =~ ^[0-9]+$ ]] || fail "expected exactly one broker, found: $broker"
-for p in $pid $broker; do
+step "all three processes are locked down"
+mapfile -t brokers < <(pgrep -P $pid -x usagelensd) # its other child is the shell that copies the log
+[[ ${#brokers[@]} == 2 ]] || fail "expected two brokers, found: ${brokers[*]}"
+for p in $pid "${brokers[@]}"; do
   grep -E '^(Uid|CapEff|CapBnd|Seccomp|NoNewPrivs):' "/proc/$p/status"
   [[ $(awk '/^Seccomp:/{print $2}' "/proc/$p/status") == 2 ]] || fail "no seccomp on $p"
   [[ $(awk '/^NoNewPrivs:/{print $2}' "/proc/$p/status") == 1 ]] || fail "no_new_privs missing on $p"
   [[ $(awk '/^Uid:/{print $2$3$4$5}' "/proc/$p/status") != *0000* ]] || fail "$p is root"
 done
 [[ $(awk '/^CapEff:/{print $2}' /proc/$pid/status) == 0000000000080004 ]] || fail "unexpected daemon capabilities"
-[[ $(awk '/^CapEff:/{print $2}' "/proc/$broker/status") == 0000000000000000 ]] || fail "broker has capabilities"
+for p in "${brokers[@]}"; do
+  [[ $(awk '/^CapEff:/{print $2}' "/proc/$p/status") == 0000000000000000 ]] || fail "broker has capabilities"
+  # Standard streams and its one connection to the daemon, not the other broker's.
+  # While it asks Docker, there is one more for a moment.
+  holds_more() { [[ $(find "/proc/$p/fd" -type l | wc -l) != 4 ]]; }
+  ends_within 5 holds_more || { ls -l "/proc/$p/fd"; fail "broker holds something it should not"; }
+done
 for t in "/proc/$pid/task/"*; do grep -q '^Seccomp:.*2' "$t/status" || fail "thread without seccomp"; done
 
-kept=$(find "/proc/$pid/fd" "/proc/$broker/fd" -lname '/mnt/*' 2>/dev/null || true)
+kept=$(find "/proc/$pid/fd" "${brokers[@]/#//proc/}" -path '*/fd/*' -lname '/mnt/*' 2>/dev/null || true)
 [[ -z $kept ]] || fail "kept a file it was handed: $kept"
-ls -l "/proc/$pid/fd" "/proc/$broker/fd"
+ls -l "/proc/$pid/fd"
 
 echo "stderr" > /mnt/disk1/handed-over
 before=$(fingerprint)
@@ -185,7 +191,7 @@ kill -0 $pid || fail "died on bad input"
 step "clean stop, saved history, disks free to unmount"
 grep -E 'VmRSS|Threads' /proc/$pid/status
 kill -TERM $pid; time wait $pid || fail "bad exit code"
-ends_within 2 kill -0 "$broker" || fail "broker survived"
+for p in "${brokers[@]}"; do ends_within 2 kill -0 "$p" || fail "broker survived"; done
 rm -f "$sock"; start; sleep 1
 check "history survived a restart" '.today.added > 180000000' "$(ask 'GET /summary')"
 check "scans survived a restart, so nothing is read again" '.scans | length == 2' "$(ask 'GET /status')"
@@ -222,14 +228,14 @@ for trap in link hardlink folder text numbers blank; do
 done
 exec 7</mnt/disk1
 for _ in 1 2 3 4; do "$rc" start & done; wait
-[[ $(pgrep -xc usagelensd) == 2 ]] || fail "expected one daemon and one broker"
+[[ $(pgrep -xc usagelensd) == 3 ]] || fail "expected one daemon and two brokers"
 exec 7<&-
 # A scan may have the disk open for a moment; a descriptor we were handed would stay.
 # Processes end while we look, so only the output counts, not the exit code of find.
 held() { local found; found=$(find /proc/[0-9]*/fd -lname '/mnt/disk1' 2>/dev/null || true); [[ -n $found ]] && echo "$found"; }
 ends_within 5 held || fail "a disk is kept busy by $(held)"
 "$rc" status; "$rc" restart
-[[ $(pgrep -xc usagelensd) == 2 ]] || fail "restart left something behind"
+[[ $(pgrep -xc usagelensd) == 3 ]] || fail "restart left something behind"
 # The array stops while a restart hangs on a daemon that does not react.
 kill -STOP "$(cat /var/run/usagelens/usagelens.pid)"
 old=$(cat /var/run/usagelens/usagelens.pid)
@@ -262,6 +268,26 @@ pkill -P $holder || true; wait $holder || true
 began=$SECONDS; "$rc" stop
 ((SECONDS - began <= 12)) || fail "stop took $((SECONDS - began)) s"
 ends_within 2 pgrep -x usagelensd || fail "still running after stop"
+
+step "Docker stops answering during a measurement: Usage Lens switches itself off and stays off"
+sock=/var/run/usagelens/usagelens.sock off=/boot/config/plugins/usagelens/switched-off.txt
+"$rc" start; [[ ! -s $off ]] || fail "switched off without a reason"
+wait_for 30 "sees the containers" 'GET /docker' '.containers | length == 3'
+sleep 20 # by now the second connection has had an answer too
+dockerd=$(pidof dockerd); kill -STOP "$dockerd"; began=$SECONDS
+ask 'POST /docker?start=1' >/dev/null
+ends_within 80 pgrep -x usagelensd && { kill -CONT "$dockerd"; fail "gave up after only $((SECONDS - began)) s"; }
+gone=1; ends_within 45 pgrep -x usagelensd || gone=0
+kill -CONT "$dockerd"
+((gone)) || fail "still running after $((SECONDS - began)) s"
+echo "ended after $((SECONDS - began)) s: $(cat $off)"
+grep -qx 'Usage Lens switched itself off because Docker did not answer for 90 seconds.' $off || fail "did not note why"
+for verb in start restart; do "$rc" $verb | tee "$work/verb"; grep -q "To start it again" "$work/verb" || fail "$verb does not say why nothing starts"; done
+! pgrep -x usagelensd || fail "started again by itself"
+"$rc" apply; sleep 1
+[[ $(pgrep -xc usagelensd) == 3 && ! -s $off ]] || fail "could not be started again"
+wait_for 10 "history was saved before the end" 'GET /summary' '.now > 0'
+"$rc" stop
 echo hello > /boot/config/plugins/usagelens/history-a.bin
 ! "$rc" start || fail "started on top of a file that is not ours"
 [[ $(cat /boot/config/plugins/usagelens/history-a.bin) == hello ]] || fail "touched a file that is not ours"

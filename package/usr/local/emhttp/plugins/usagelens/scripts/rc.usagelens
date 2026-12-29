@@ -1,11 +1,12 @@
 #!/bin/bash
-# Service control for Usage Lens: start | stop | restart | status
+# Service control for Usage Lens: start | stop | restart | apply | status
 # emhttp waits for this script, so every wait here is bounded.
 
 DAEMON=/usr/local/sbin/usagelensd
 RUN=/var/run/usagelens
 PIDFILE=$RUN/usagelens.pid
 CONFIG=/boot/config/plugins/usagelens
+OFF=$CONFIG/switched-off.txt # the daemon notes here why it switched itself off
 
 # Everything below stays inside a real folder that belongs to root alone, and only replaces
 # files of the kind we make ourselves.
@@ -49,9 +50,23 @@ running() {
   echo "$pid ${stat[19]}"
 }
 
+switched_off() { [[ -f $OFF && $(head -c 30 "$OFF") == "Usage Lens switched itself off" ]]; }
+
+# Somebody pressed Apply in the settings, so what they chose there counts from now on.
+apply() {
+  stop || return 1
+  if switched_off; then rm -f "$OFF"; fi
+  start
+}
+
 start() {
   if grep -q '^SERVICE="disable"' "$CONFIG/usagelens.cfg" 2>/dev/null; then
     echo "Usage Lens is disabled in its settings."
+    return 0
+  fi
+  if switched_off; then
+    head -n 1 "$OFF"
+    echo "To start it again, choose Yes under Settings > Usage Lens."
     return 0
   fi
   if [[ -n $(running) ]]; then
@@ -158,5 +173,6 @@ case "$1" in
   start) start ;;
   stop) stop ;;
   restart) stop && start ;;
-  *) echo "usage: $0 start|stop|restart|status"; exit 1 ;;
+  apply) apply ;;
+  *) echo "usage: $0 start|stop|restart|apply|status"; exit 1 ;;
 esac

@@ -15,7 +15,7 @@ use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SAMPLE_SECS: Time = 60;
@@ -126,7 +126,7 @@ pub fn now() -> Time {
 }
 
 /// Sleep in short steps so a stop request is noticed within a second.
-fn nap(seconds: u64) {
+pub(crate) fn nap(seconds: u64) {
     for _ in 0..seconds {
         if sys::stopping() {
             return;
@@ -157,6 +157,11 @@ impl App {
 
     pub fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether anybody could get at the state right now.
+    pub fn is_free(&self) -> bool {
+        !matches!(self.state.try_lock(), Err(TryLockError::WouldBlock))
     }
 
     pub fn request_scan(&self, wake: bool) {
@@ -1308,6 +1313,16 @@ mod tests {
         let usage = docker.usage.unwrap();
         assert_eq!(usage.layers_bytes, Some(42));
         assert_eq!(usage.volumes.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_held_state_is_noticed_without_waiting_for_it() {
+        let app = App::new(Config::default(), Roots::default(), History::default());
+        assert!(app.is_free());
+        let held = app.state();
+        assert!(!app.is_free());
+        drop(held);
+        assert!(app.is_free());
     }
 
     #[test]

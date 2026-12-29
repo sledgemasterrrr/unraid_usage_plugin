@@ -88,24 +88,46 @@ impl Cache {
     }
 }
 
+/// While this file holds a reason, Usage Lens does not start. The service script removes it when
+/// somebody applies the settings. It is opened empty, so that the lock can stay in place.
+pub struct OffSwitch(File);
+
+impl OffSwitch {
+    /// Must run before the lock-down.
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let (file, len) = open_plain(path)?;
+        if len > 0 {
+            return Err(refuse(path, "says that Usage Lens is switched off"));
+        }
+        Ok(Self(file))
+    }
+
+    pub fn set(&self, reason: &str) -> io::Result<()> {
+        let text = format!("Usage Lens switched itself off because {reason}.\n");
+        self.0.write_all_at(text.as_bytes(), 0)?;
+        self.0.sync_all()
+    }
+}
+
 fn unpack(packed: &[u8]) -> Option<Vec<u8>> {
     miniz_oxide::inflate::decompress_to_vec_with_limit(packed, MAX_UNPACKED).ok()
 }
 
-/// Open one of our own files, or create it `size` bytes long. This runs as root, so anything
-/// that is not certainly ours is refused and left exactly as it is.
+fn refuse(path: &Path, why: &str) -> io::Error {
+    io::Error::other(format!(
+        "{} {why}; it was not touched. Move it away to continue",
+        path.display()
+    ))
+}
+
+/// Open or create a plain file. Also returns its size. This runs as root, so anything that is
+/// not certainly ours is refused and left exactly as it is.
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
-fn open_own(path: &Path, magic: [u8; 8], size: u64) -> io::Result<File> {
+fn open_plain(path: &Path) -> io::Result<(File, u64)> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let refuse = |why: &str| {
-        io::Error::other(format!(
-            "{} {why}; it was not touched. Move it away to continue",
-            path.display()
-        ))
-    };
     let folder = path.parent().unwrap_or(Path::new("/"));
     if !std::fs::symlink_metadata(folder)?.is_dir() {
-        return Err(refuse("is not in a real folder"));
+        return Err(refuse(path, "is not in a real folder"));
     }
     let mut options = std::fs::OpenOptions::new();
     options
@@ -120,20 +142,27 @@ fn open_own(path: &Path, magic: [u8; 8], size: u64) -> io::Result<File> {
     };
     let meta = file.metadata()?;
     if !meta.is_file() || meta.nlink() != 1 {
-        return Err(refuse("is not a plain file"));
+        return Err(refuse(path, "is not a plain file"));
     }
+    Ok((file, meta.len()))
+}
+
+/// Open one of our own files, or create it `size` bytes long.
+#[allow(clippy::disallowed_methods)]
+fn open_own(path: &Path, magic: [u8; 8], size: u64) -> io::Result<File> {
+    let (file, len) = open_plain(path)?;
     // The name of the format is the first thing written, so only a file that was cut off
     // before that is empty, and an empty file holds nothing that could be lost.
-    if meta.len() == 0 {
+    if len == 0 {
         file.write_all_at(&magic, 0)?;
     } else {
         let mut head = [0; 8];
         let read = file.read_exact_at(&mut head, 0);
-        if read.is_err() || head != magic || (size > 0 && meta.len() > size) {
-            return Err(refuse("does not look like a Usage Lens file"));
+        if read.is_err() || head != magic || (size > 0 && len > size) {
+            return Err(refuse(path, "does not look like a Usage Lens file"));
         }
     }
-    if size > 0 && meta.len() < size {
+    if size > 0 && len < size {
         file.set_len(size)?;
         file.sync_all()?;
     }
@@ -274,6 +303,25 @@ mod tests {
             assert_eq!(store.load(), None);
             assert!(store.save(b"x").unwrap());
         }
+    }
+
+    #[test]
+    fn the_off_switch_stays_until_somebody_removes_it() {
+        let path = dir("off").join("switched-off.txt");
+        for _ in 0..2 {
+            // Used by every start that went well.
+            OffSwitch::open(&path).unwrap();
+        }
+        let switch = OffSwitch::open(&path).unwrap();
+        for _ in 0..2 {
+            switch.set("this is a test").unwrap();
+        }
+        let expected = "Usage Lens switched itself off because this is a test.\n";
+        assert!(OffSwitch::open(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("/dev/null", &path).unwrap();
+        assert!(OffSwitch::open(&path).is_err());
     }
 
     #[test]

@@ -27,7 +27,8 @@ Docker: access to the Docker socket is equivalent to admin rights, so the main d
 have it. Before locking down, `usagelensd` forks a small **broker** process. The broker has no
 capabilities and cannot open any file; its only input is a fixed 33-byte message (an opcode and a
 container id) and its only output is the reply to one of a closed list of `GET` requests. The main
-daemon is not in the `docker` group and `connect` is not on its seccomp list. The honest limit:
+daemon is not in the `docker` group and `connect` is not on its seccomp list. A second broker, the
+same code, only asks for the container list, for the guard in section 2. The honest limit:
 the kernel cannot inspect HTTP, so the broker's roughly 100 lines are trusted code.
 
 What this guarantee covers: user data, containers, and system configuration. The daemon does write
@@ -51,6 +52,15 @@ No async runtime, no database, no C dependencies. Static musl binary.
 
 Lifetime = array lifetime. Started by the `started` event, stopped by `stopping_svcs`
 before disks unmount, so an open directory can never block an array stop. SIGKILL is safe.
+
+Guard (`guard.rs`): Docker is asked for its containers every 15 s over a connection of its own, because
+measuring one container may rightly take minutes. If an answer takes 90 s, or our own state stays
+locked that long, or we do not get to run for that long, the daemon saves its history, notes the reason
+in `switched-off.txt` and ends. The file is opened empty before the lock-down; while it holds a reason,
+neither the service script nor the daemon starts, whether after a reboot, an update or an array start.
+Only `rc.usagelens apply`, which the settings page calls, removes it. Docker counts only after its first
+answer, because a starting Docker accepts requests minutes before it answers them. Not covered: slow Unraid
+pages while Docker answers, and work that Docker had already begun when we ended.
 
 ## 3. Data collection and its cost
 

@@ -63,7 +63,7 @@
     const options = post ? { method: 'POST', body: new URLSearchParams({ csrf_token: window.csrf_token || '' }) } : {};
     const reply = await fetch('/plugins/usagelens/include/api.php?' + query, options);
     const data = await reply.json().catch(() => ({ error: 'The server sent an unreadable answer.' }));
-    if (data.error) throw new Error(data.error);
+    if (data.error) throw Object.assign(new Error(data.error), { off: data.off === true });
     return data;
   }
 

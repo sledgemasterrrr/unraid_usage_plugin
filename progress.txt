@@ -124,3 +124,11 @@ Started: 2026-12-28
 - **Learnings for future iterations:**
   - A check that also runs the old, bad request shows that the check can fail. Keep it.
 ---
+## 2026-12-29 - US-020
+- The owner asked for it: Usage Lens ends and stays off if Docker, the server or it itself does not respond for 90 seconds.
+- A second broker (same code) asks for the container list every 15 s, because the first may be busy with one container for minutes. A note in `switched-off.txt` keeps us off; only Apply in the settings removes it.
+- Files changed: guard.rs, store.rs, main.rs, sys.rs, app.rs, rc.usagelens, UsageLensSettings.page, api.php, the pages, integration.sh, docs
+- **Learnings for future iterations:**
+  - Docker accepts connections before it answers any. Count its silence only after its first answer, or every slow start is a false alarm.
+  - Unraid disables Apply until a field changes. To make "start again" possible, show the setting as it really is: No.
+---

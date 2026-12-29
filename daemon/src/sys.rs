@@ -23,6 +23,11 @@ pub fn catch_stop_signals() {
     }
 }
 
+/// The same as a signal from outside.
+pub fn stop() {
+    STOP.store(true, Ordering::Relaxed);
+}
+
 pub fn stopping() -> bool {
     STOP.load(Ordering::Relaxed)
 }
@@ -132,15 +137,23 @@ pub fn drop_inherited_files() -> std::io::Result<()> {
 }
 
 /// Split off a child process connected by a socket pair. Call before any thread exists.
+/// `others` are our ends of the connections to earlier children, which this one must not have.
 pub fn fork_with(
     child: impl FnOnce(std::os::unix::net::UnixStream),
+    others: &[&std::os::unix::net::UnixStream],
 ) -> std::io::Result<std::os::unix::net::UnixStream> {
+    use std::os::fd::AsRawFd;
     let (ours, theirs) = std::os::unix::net::UnixStream::pair()?;
     // SAFETY: single-threaded at this point, so the child may run arbitrary code.
     match unsafe { libc::fork() } {
         -1 => Err(std::io::Error::last_os_error()),
         0 => {
             drop(ours);
+            for other in others {
+                // SAFETY: their owners live in the parent's part of the program, which never
+                // runs here: this process ends below without returning.
+                unsafe { libc::close(other.as_raw_fd()) };
+            }
             child(theirs);
             std::process::exit(0)
         }
