@@ -141,3 +141,10 @@ Started: 2026-12-28
   - Watch the loop that does the work, not a lock it uses.
   - Changing one byte cannot be interrupted half-way. Prefer that to writing, deleting or recognising texts.
 ---
+## 2026-12-29 - US-020 (second review round)
+- Codex: HOLD, again all findings accepted. The worst: the daemon and the script used different names for the note, because a rename missed one place. Only OffSwitch::open knows the name now, and the end-to-end tests read it.
+- Whoever gets Docker's first answer arms the guard; the note writer exists from the start; an end by SIGTERM waits for a note that is due; Apply with No keeps the note; a cut-off first note is completed.
+- **Learnings for future iterations:**
+  - After renaming anything that several languages share, search the whole repository for the old name before committing.
+  - A server in trouble may refuse new threads. Start whatever the emergency path needs at the beginning.
+---

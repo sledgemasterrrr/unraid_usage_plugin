@@ -6,7 +6,7 @@ use usagelensd::api;
 use usagelensd::app::App;
 use usagelensd::broker::{self, Client};
 use usagelensd::config::Config;
-use usagelensd::guard::{self, Guard};
+use usagelensd::guard;
 use usagelensd::history::History;
 use usagelensd::model::Roots;
 use usagelensd::sandbox::{lock_down, Role};
@@ -59,7 +59,7 @@ fn run() -> Result<(), String> {
     let failed = |e| format!("starting broker: {e}");
     let docker = sys::fork_with(broker::serve, &[]).map_err(failed)?;
     let probe = sys::fork_with(broker::serve, &[&docker]).map_err(failed)?;
-    let switch = OffSwitch::open(&args.data.join("switched-off.txt")).map_err(|e| e.to_string())?;
+    let switch = OffSwitch::open(&args.data).map_err(|e| e.to_string())?;
     let mut store = Store::open(&args.data)
         .map_err(|e| format!("opening history in {}: {e}", args.data.display()))?;
     let cache = Cache::open(&args.socket.with_file_name("scans.bin"))
@@ -83,16 +83,22 @@ fn run() -> Result<(), String> {
     let app = App::new(config, args.roots, history.unwrap_or_default());
     app.restore_scans(&cache);
     eprintln!("running read-only; the kernel now refuses any change to files");
-    let guard = Guard::default();
+    let (hangs, notes) = std::sync::mpsc::channel();
     std::thread::scope(|threads| {
-        threads.spawn(|| guard.watch(&app, &switch));
-        threads.spawn(|| guard.probe_docker(Client::new(probe), broker::docker_id, guard::PROBE));
+        threads.spawn(|| app.guard.write_note(notes, &switch));
+        threads.spawn(|| app.guard.watch(hangs));
+        threads.spawn(|| {
+            let client = Client::new(probe);
+            app.guard
+                .probe_docker(client, broker::docker_id, guard::PROBE);
+        });
         for _ in 0..api::WORKERS {
             threads.spawn(|| api::serve(&app, &listener));
         }
         threads.spawn(|| app.run_scanner(&cache));
         threads.spawn(|| app.run_docker(Client::new(docker)));
         app.run_sampler(store);
+        app.guard.finish_note();
         // Other threads may be waiting on a disk or a socket; they hold nothing worth saving.
         std::process::exit(0)
     })

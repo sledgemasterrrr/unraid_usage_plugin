@@ -270,7 +270,7 @@ began=$SECONDS; "$rc" stop
 ends_within 2 pgrep -x usagelensd || fail "still running after stop"
 
 step "switched off: nothing but a settings page that showed it starts Usage Lens again"
-off=/boot/config/plugins/usagelens/off-switch.txt
+off=/boot/config/plugins/usagelens/off-switch.txt cfg=/boot/config/plugins/usagelens/usagelens.cfg
 [[ $(cat $off) == "Usage Lens off switch: 0" ]] || fail "unexpected switch: $(cat $off)"
 echo "Usage Lens off switch: 1" > $off
 for verb in start restart apply "apply 123"; do
@@ -278,15 +278,20 @@ for verb in start restart apply "apply 123"; do
   "$rc" $verb | tee "$work/verb"; grep -q "switched itself off" "$work/verb" || fail "$verb does not say why nothing starts"
   ! pgrep -x usagelensd || fail "$verb started it again"
 done
+# Something else is changed while the page says No; then a page from before the shutdown says Yes.
+echo 'SERVICE="disable"' > $cfg; "$rc" apply "$(stat -c %Y $off)"
+echo 'SERVICE="enable"' > $cfg; "$rc" apply ""
+! pgrep -x usagelensd || fail "an old page started it again"
 "$rc" apply "$(stat -c %Y $off)"
 [[ $(pgrep -xc usagelensd) == 3 && $(cat $off) == "Usage Lens off switch: 0" ]] || fail "could not be switched on again"
 "$rc" stop
-for foreign in "Usage Lens off switch: 1 or not" "hello"; do
-  echo "$foreign" > $off
+for foreign in 'Usage Lens off switch: 1 or not\n' 'Usage Lens off switch: 1\0' 'Usage Lens off switch: 4\n' 'hello\n'; do
+  # shellcheck disable=SC2059 # it is a format
+  printf "$foreign" > $off; before=$(sha256sum $off)
   ! "$rc" apply "$(stat -c %Y $off)" || fail "started with a file that is not ours"
-  [[ $(cat $off) == "$foreign" ]] || fail "touched a file that is not ours"
+  [[ $(sha256sum $off) == "$before" ]] || fail "touched a file that is not ours"
 done
-rm $off
+rm $off $cfg
 echo hello > /boot/config/plugins/usagelens/history-a.bin
 ! "$rc" start || fail "started on top of a file that is not ours"
 [[ $(cat /boot/config/plugins/usagelens/history-a.bin) == hello ]] || fail "touched a file that is not ours"

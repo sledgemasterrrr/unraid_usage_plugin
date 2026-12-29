@@ -97,26 +97,30 @@ const SWITCH: &[u8; 25] = b"Usage Lens off switch: 0\n";
 const SWITCH_AT: usize = SWITCH.len() - 2;
 
 impl OffSwitch {
-    /// Must run before the lock-down.
-    pub fn open(path: &Path) -> io::Result<Self> {
-        let (file, len) = open_plain(path)?;
-        if len == 0 {
-            file.write_all_at(SWITCH, 0)?;
-            file.sync_all()?;
+    /// Open or create `off-switch.txt`. Must run before the lock-down.
+    pub fn open(dir: &Path) -> io::Result<Self> {
+        let path = dir.join("off-switch.txt");
+        let (file, len) = open_plain(&path)?;
+        let mut text = vec![0; len.min(SWITCH.len() as u64 + 1) as usize];
+        file.read_exact_at(&mut text, 0)?;
+        if SWITCH.starts_with(&text) {
+            // New, or cut off while it was new.
+            if text.len() < SWITCH.len() {
+                file.write_all_at(SWITCH, 0)?;
+                file.sync_all()?;
+            }
             return Ok(Self(file));
         }
-        let mut text = [0; SWITCH.len()];
-        let read = file.read_exact_at(&mut text, 0);
-        let digit = std::mem::replace(&mut text[SWITCH_AT], b'0');
-        if read.is_err() || len != SWITCH.len() as u64 || text != *SWITCH {
-            return Err(refuse(path, "does not look like a Usage Lens file"));
+        if let Some(reason @ b'1'..=b'3') = text.get(SWITCH_AT).copied() {
+            text[SWITCH_AT] = b'0';
+            if text == SWITCH {
+                return Err(io::Error::other(format!(
+                    "Usage Lens switched itself off ({}). Choose Yes in its settings to start it again",
+                    char::from(reason)
+                )));
+            }
         }
-        if digit != b'0' {
-            return Err(io::Error::other(
-                "Usage Lens switched itself off. Choose Yes in its settings to start it again",
-            ));
-        }
-        Ok(Self(file))
+        Err(refuse(&path, "does not look like a Usage Lens file"))
     }
 
     pub fn set(&self, reason: u8) -> io::Result<()> {
@@ -323,25 +327,34 @@ mod tests {
 
     #[test]
     fn the_off_switch_stays_until_somebody_removes_it() {
-        let path = dir("off").join("switched-off.txt");
-        for _ in 0..2 {
-            // Used by every start that went well.
-            OffSwitch::open(&path).unwrap();
-        }
+        let dir = dir("off");
+        let path = dir.join("off-switch.txt");
         let read = || std::fs::read_to_string(&path).unwrap();
-        assert_eq!(read(), "Usage Lens off switch: 0\n");
-        let switch = OffSwitch::open(&path).unwrap();
+        for begun in ["", "Usage Le", "Usage Lens off switch: 0"] {
+            std::fs::write(&path, begun).unwrap();
+            for _ in 0..2 {
+                OffSwitch::open(&dir).unwrap();
+                assert_eq!(read(), "Usage Lens off switch: 0\n");
+            }
+        }
+        let switch = OffSwitch::open(&dir).unwrap();
         switch.set(2).unwrap();
-        assert!(OffSwitch::open(&path).is_err());
+        assert!(OffSwitch::open(&dir).is_err());
         assert_eq!(read(), "Usage Lens off switch: 2\n");
-        for foreign in ["Usage", "Usage Lens off switch: 0\nand more", "hello"] {
+        for foreign in [
+            "Usage Lens off switch: 0\nand more",
+            "Usage Lens off switch: 1\0",
+            "Usage Lens off switch: 4\n",
+            "Usage Lens off switch: 1",
+            "hello",
+        ] {
             std::fs::write(&path, foreign).unwrap();
-            assert!(OffSwitch::open(&path).is_err());
+            assert!(OffSwitch::open(&dir).is_err());
             assert_eq!(read(), foreign);
         }
         std::fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink("/dev/null", &path).unwrap();
-        assert!(OffSwitch::open(&path).is_err());
+        assert!(OffSwitch::open(&dir).is_err());
     }
 
     #[test]

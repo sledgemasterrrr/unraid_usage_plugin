@@ -127,10 +127,11 @@ wait $pid || fail "bad exit code"
 echo "ended after $took s"
 [[ $(cat "$work/data/off-switch.txt") == "Usage Lens off switch: 1" ]] || fail "did not note why"
 rm -f "$sock"
-! "$bin" --data "$work/data" --socket "$sock" --emhttp "$work/emhttp" 2>>"$work/log" || fail "started again"
+code=0; timeout 20 "$bin" --data "$work/data" --socket "$sock" --emhttp "$work/emhttp" 2>>"$work/log" || code=$?
+((code == 1)) || fail "started again, or ended for another reason: $code"
 rm -f "$work/data/off-switch.txt" "$sock"
 "$bin" --data "$work/data" --socket "$sock" --emhttp "$work/emhttp" 2>>"$work/log" & pid=$!
-sleep 2
+for ((i = 0; i < 100; i++)); do [[ -S $sock ]] && ask 'GET /summary' >/dev/null 2>&1 && break; sleep 0.2; done
 [[ $(ask 'GET /summary' | jq .since) == "$since" ]] || fail "lost the history"
 kill -TERM $pid; wait $pid || fail "bad exit code"
 echo; echo "ALL PASSED"

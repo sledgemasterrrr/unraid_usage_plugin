@@ -95,9 +95,12 @@ impl Client {
     }
 }
 
+/// Inode and change time of its socket.
+pub type DockerId = (u64, i64, i64);
+
 /// Something if Docker's socket exists, i.e. the service is enabled. Docker makes a new socket
 /// whenever it starts, so another value means another Docker.
-pub fn docker_id() -> Option<(u64, i64, i64)> {
+pub fn docker_id() -> Option<DockerId> {
     let meta = std::fs::metadata(SOCKET).ok()?;
     Some((meta.ino(), meta.ctime(), meta.ctime_nsec()))
 }
