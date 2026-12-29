@@ -192,3 +192,6 @@ Started: 2026-12-28
 - **Learnings for future iterations:**
   - Two timers with the same interval behind one gate can collide every time. The loser must try again soon, not one interval later.
 ---
+## 2026-12-29 - US-022 (CI)
+- large-docker.sh failed now and then with containerd: since one container has 150,000 files, the first one can take longer than the 10 s the test allowed. Docker answered in 0.25 s meanwhile. The test now waits up to 70 s and says what the measurement waits for.
+---

@@ -81,7 +81,10 @@ echo "=== measuring on request: Docker keeps answering, the culprit is found, an
 ask 'POST /docker?start=1' >/dev/null
 probe 10
 echo "while measuring, the slowest answer took $worst ms, Docker used $load/1000 of a core; $(ask 'GET /docker' | jq -c '[.measured, .measuring]')"
-is '.measuring[0] > 0 or .measured > 0' || fail "does not measure"
+# The first one has 150,000 files, so it may take longer than that.
+for ((i = 0; i < 60; i++)); do is '.measuring[0] > 0 or .measured > 0' && break; sleep 1; done
+((i < 60)) || { ask 'GET /docker' | jq '{job, waiting, measuring, measure_error}'; cat /proc/loadavg; fail "does not measure"; }
+echo "the first container was done after $((10 + i)) s"
 ((worst <= 5000)) || fail "Docker answered slowly while measuring"
 if [[ $storage == btrfs ]]; then # with containerd it may be done already
   is '.job == "running"' || fail "nothing left to stop, so this would test nothing"
@@ -134,7 +137,7 @@ echo "=== Docker hangs in the middle of a measurement: Usage Lens ends by itself
 since=$(ask 'GET /summary' | jq .since) # so far only in memory: the first save is due after six hours
 [[ $since -gt 1700000000 && $since -lt $(($(date +%s) - 600)) ]] || fail "no history to lose: $since"
 ask 'POST /docker?start=1' >/dev/null
-for ((i = 0; i < 30; i++)); do is '.job == "running" and .measuring[0] > 0' && break; sleep 1; done
+for ((i = 0; i < 70; i++)); do is '.job == "running" and .measuring[0] > 0' && break; sleep 1; done
 is '.job == "running" and .measuring[0] > 0' || fail "not measuring, so this would test nothing"
 kill -STOP "$dockerd"; began=$SECONDS
 while kill -0 $pid 2>/dev/null && ((SECONDS - began < 135)); do sleep 1; done
