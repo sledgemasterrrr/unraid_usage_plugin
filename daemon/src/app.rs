@@ -674,12 +674,10 @@ impl App {
 
     fn list_containers(&self, client: &mut Client) -> Result<(), String> {
         let docker = broker::docker_id();
-        let began = Instant::now();
-        let list = client.ask(&Query::Containers)?;
-        let took = began.elapsed();
+        let list = self.guard.time_list(|| client.ask(&Query::Containers))?;
         let mut containers = docker::parse_containers(&list)?;
         // From here on it may be made to work, so the guard must know it.
-        self.guard.docker_answered(docker, took);
+        self.guard.docker_answered(docker);
         let mut state = self.state();
         for c in &mut containers {
             let before = state.docker.containers.iter().find(|old| old.id == c.id);

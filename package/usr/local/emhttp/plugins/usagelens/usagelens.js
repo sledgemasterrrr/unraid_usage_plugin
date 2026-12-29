@@ -233,7 +233,8 @@
   function waitForDocker(delay) {
     dockerTimer = setTimeout(async () => {
       if (state.tab !== 'docker') return;
-      if (document.hidden || !status || !await alone(refresh)) waitForDocker(delay);
+      if (document.hidden || !status) waitForDocker(delay);
+      else if (!await alone(refresh)) waitForDocker(500); // soon, or another request may be in the way every time
     }, delay);
   }
   async function docker() {

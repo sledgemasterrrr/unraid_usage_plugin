@@ -187,3 +187,8 @@ Started: 2026-12-28
 - **Learnings for future iterations:**
   - Whatever was checked before a wait must be checked again after it.
 ---
+## 2026-12-29 - US-021 to US-024 (fourth review round)
+- Codex: HOLD, two small findings, both accepted. The list of containers on the measuring connection is timed while it is under way and also if it fails; a Docker page whose turn is taken tries again after half a second.
+- **Learnings for future iterations:**
+  - Two timers with the same interval behind one gate can collide every time. The loser must try again soon, not one interval later.
+---

@@ -149,3 +149,19 @@ test('the Docker page says what a measurement waits for, also before it has begu
   assert.equal(say({ job: 'running', waiting: null, measuring: [1, 7] }), 'Measuring containers: 1 of 7 done');
   assert.equal(say({ job: 'asked', waiting: null, measuring: null }), 'Measuring starts…');
 });
+
+test('the Docker page tries again soon if another request is in the way', async () => {
+  const read = name => fs.readFileSync(path.join(__dirname, '../package/usr/local/emhttp/plugins/usagelens', name), 'utf8');
+  const source = read('usagelens.js');
+  const wait = source.slice(source.indexOf('  function waitForDocker'), source.indexOf('  async function docker()'));
+  const timers = [];
+  const world = { state: { tab: 'docker' }, status: {}, document: { hidden: false }, refresh() {}, dockerTimer: 0,
+    setTimeout: (f, delay) => timers.push([f, delay]), alone: async () => world.free };
+  vm.runInNewContext(wait + '\nwaitForDocker(10000);', world);
+  world.free = false;
+  await timers[0][0]();
+  assert.equal(timers[1][1], 500);
+  world.free = true;
+  await timers[1][0]();
+  assert.equal(timers.length, 2, 'the page sets the next one itself after an answer');
+});

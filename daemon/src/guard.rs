@@ -59,6 +59,8 @@ struct Signs {
     blind: Option<Instant>,
     /// How long Docker took for its last answer.
     took: Duration,
+    /// Since when the connection for measuring waits for a list of containers.
+    listing: Option<Instant>,
 }
 
 impl Signs {
@@ -66,8 +68,10 @@ impl Signs {
         if self.blind.is_some() {
             return true; // for all we know
         }
-        let waiting = self.asked.map(|a| now.saturating_duration_since(a.1));
-        self.took.max(waiting.unwrap_or_default()) >= SLOW
+        let waiting = [self.asked.map(|a| a.1), self.listing];
+        let waiting = waiting.into_iter().flatten().min();
+        let waiting = waiting.map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
+        self.took.max(waiting) >= SLOW
     }
 
     /// `checked` is when we last looked.
@@ -101,6 +105,7 @@ impl Default for Guard {
             known: None,
             blind: None,
             took: Duration::ZERO,
+            listing: None,
         };
         Self {
             signs: Mutex::new(signs),
@@ -161,12 +166,22 @@ impl Guard {
         self.signs().main = Instant::now();
     }
 
-    /// Call when Docker answered, whoever asked, with how long it took for its list of containers.
-    pub fn docker_answered(&self, docker: Option<DockerId>, took: Duration) {
+    /// Watch how long Docker takes for its list of containers, whatever comes of it.
+    pub fn time_list<T>(&self, ask: impl FnOnce() -> T) -> T {
+        let began = Instant::now();
+        self.signs().listing = Some(began);
+        let answer = ask();
         let mut signs = self.signs();
-        if took >= SLOW {
-            signs.took = took; // until the next probe
+        signs.listing = None;
+        if began.elapsed() >= SLOW {
+            signs.took = began.elapsed(); // until the next probe
         }
+        answer
+    }
+
+    /// Call when Docker answered, whoever asked.
+    pub fn docker_answered(&self, docker: Option<DockerId>) {
+        let mut signs = self.signs();
         if signs.known.map(|k| k.0) != docker {
             signs.known = docker.map(|id| (id, Instant::now()));
         }
@@ -185,7 +200,7 @@ impl Guard {
                 self.signs().asked = Some((id, began));
                 let answer = client.ask(&Query::Containers);
                 if answer.is_ok() {
-                    self.docker_answered(Some(id), began.elapsed());
+                    self.docker_answered(Some(id));
                 }
                 {
                     let mut signs = self.signs();
@@ -295,6 +310,7 @@ mod tests {
                 known: known.map(|(id, t)| (id, at(t))),
                 blind: None,
                 took: Duration::ZERO,
+                listing: None,
             };
             Some((second, signs.hanging(at(second), at(second - 1))?))
         })
@@ -333,6 +349,7 @@ mod tests {
             known: Some((ONE, start)),
             blind: None,
             took: Duration::ZERO,
+            listing: None,
         };
         assert_eq!(signs.hanging(after(89), start), None);
         // Nothing else could answer us meanwhile either.
@@ -358,13 +375,21 @@ mod tests {
         assert!(!signs.docker_is_slow(after(20)));
         signs.blind = Some(start);
         assert!(signs.docker_is_slow(after(20)));
-        // The other connection notices it too.
+        signs.blind = None;
+        // The other connection notices it too, at once and also if it ends with an error.
+        signs.listing = Some(after(20));
+        assert!(!signs.docker_is_slow(after(22)));
+        assert!(signs.docker_is_slow(after(23)));
         let guard = Guard::default();
-        guard.docker_answered(Some(ONE), Duration::from_millis(20));
+        assert_eq!(guard.time_list(|| "quick"), "quick");
         assert!(!guard.docker_is_slow());
-        guard.docker_answered(Some(ONE), Duration::from_secs(4));
-        assert!(guard.docker_is_slow());
-        guard.docker_answered(Some(ONE), Duration::from_millis(20));
+        let _ = guard.time_list(|| {
+            std::thread::sleep(SLOW);
+            assert!(guard.docker_is_slow());
+            Err::<(), _>("HTTP 500")
+        });
+        assert!(guard.signs().listing.is_none());
+        guard.time_list(|| ());
         assert!(
             guard.docker_is_slow(),
             "only a probe can tell that it is over"
