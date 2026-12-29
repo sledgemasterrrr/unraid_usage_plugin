@@ -3,7 +3,7 @@
 use crate::broker::{self, Client};
 use crate::config::{Config, Schedule};
 use crate::diagnose::diagnose;
-use crate::docker::{self, ImageSizes, Query, Trouble};
+use crate::docker::{self, Query, Trouble};
 use crate::history::{History, Range};
 use crate::library::{self, Scans};
 use crate::model::*;
@@ -591,7 +591,7 @@ impl App {
         } else if result.is_ok() && at >= plan.sizes {
             plan.sizes = at + DOCKER_SIZES;
             plan.findings = at;
-            result = self.known_sizes(client, false);
+            result = self.known_sizes(client);
         }
         if let Err(Trouble::Broken(_)) = result {
             // It may be restarting, or busy with what it did not answer. Leave it alone from now
@@ -620,22 +620,16 @@ impl App {
     }
 
     /// What Docker already knows, and the log files. The only sizes measured unasked.
-    fn known_sizes(&self, client: &mut Client, asked: bool) -> Result<(), Trouble> {
+    fn known_sizes(&self, client: &mut Client) -> Result<(), Trouble> {
         let containers = self.state().docker.containers.clone();
         let sizes = containers.iter().map(|c| (c.id.clone(), log_bytes(&c.id)));
         let logs = sizes.collect();
         self.state().docker.logs = logs;
         let info = client.ask(&Query::Info)?;
-        let cost = docker::parse_info(&info).map_err(Trouble::Failed)?;
-        let cheap = cost == ImageSizes::Known || (asked && cost == ImageSizes::Counted);
-        if !cheap {
+        if !docker::knows_image_sizes(&info).map_err(Trouble::Failed)? {
             return Ok(());
         }
-        let images = if asked {
-            self.ask_gently(client, &Query::Images)?
-        } else {
-            client.ask(&Query::Images)?
-        };
+        let images = client.ask(&Query::Images)?;
         let images = docker::parse_usage(&images).map_err(Trouble::Failed)?;
         let mut state = self.state();
         let usage = state.docker.usage.get_or_insert_default();
@@ -647,7 +641,7 @@ impl App {
     /// Everything, because somebody asked for it: one request at a time, with rests.
     fn measure_docker(&self, client: &mut Client) -> Result<(), Trouble> {
         let mut problems = Vec::new();
-        match self.known_sizes(client, true) {
+        match self.known_sizes(client) {
             Err(Trouble::Failed(e)) => problems.push(format!("Sizes of images: {e}.")),
             Ok(()) | Err(Trouble::Gone) => {}
             end => return end,
@@ -677,11 +671,12 @@ impl App {
         containers.sort_by_key(|c| std::cmp::Reverse(written.get(&c.name).copied()));
         let total = containers.len();
         let mut listed = Instant::now();
-        let mut failed = Vec::new();
+        let (mut measured, mut failed) = (0, Vec::new());
         for (done, c) in containers.iter().enumerate() {
             self.state().docker.measuring = Some((done, total));
             match self.measure_container(client, c) {
-                Ok(()) | Err(Trouble::Gone) => {}
+                Ok(()) => measured += 1,
+                Err(Trouble::Gone) => {}
                 Err(Trouble::Failed(e)) => failed.push(format!("{}: {e}", c.name)),
                 Err(end) => return Err(end),
             }
@@ -691,10 +686,10 @@ impl App {
                 listed = Instant::now();
             }
         }
-        let count = failed.len();
-        if count < total || total == 0 {
+        if measured > 0 || total == 0 {
             self.state().docker.measured = now();
         }
+        let count = failed.len();
         Ok(failed
             .pop()
             .map(|last| format!("{count} of {total} containers could not be measured. {last}")))
@@ -1253,6 +1248,16 @@ mod tests {
             (10..300).for_each(&mut minute);
             assert_eq!(count(&asked, is_heavy), 0, "{driver}");
             assert_eq!(count(&asked, |q| *q == Query::Images), images, "{driver}");
+            // Also on request, no single question may make Docker look through every container.
+            app.request_docker(false);
+            minute(300);
+            assert_eq!(count(&asked, |q| matches!(q, Query::Measure(_))), 79);
+            assert_eq!(
+                count(&asked, |q| *q == Query::Images),
+                images * 2,
+                "{driver}"
+            );
+            assert_eq!(app.state().docker.measure_error, None);
         }
     }
 
@@ -1433,7 +1438,7 @@ mod tests {
         assert!(error.contains("images") && error.contains("volumes"));
         // A size that could not be measured again must not pass for a new one.
         let docker = FakeDocker {
-            measure: |_| Err("HTTP/1.0 500 Oops"),
+            measure: |i| Err(["HTTP/1.0 500 Oops", "HTTP/1.0 404 Gone"][i % 2]),
             ..FakeDocker::default()
         };
         let (app, mut client, _) = docker.start();

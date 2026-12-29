@@ -92,7 +92,12 @@ is '.job == "idle" and .measured > 0 and .measure_error == null and ([.container
 echo "all $count containers measured in $i s"
 is '[.containers[] | select(.name == "c5") | .layer_bytes > 260000000] == [true]' || fail "missed the large container"
 is '[.layers[][] | select(.path == "/download" and .bytes > 260000000)] | length == 1' || fail "did not say where the data is"
-is '.usage.layers_bytes > 500000000 and .usage.volumes != null' || fail "no image or volume sizes"
+is '.usage.volumes != null' || fail "no volume sizes"
+if [[ $storage == btrfs ]]; then
+  is '.usage.layers_bytes > 500000000' || fail "no image sizes"
+else # there, one question about images can make Docker look through every container
+  is '.usage.layers_bytes == null' || fail "asked containerd for image sizes"
+fi
 
 if [[ $storage == btrfs ]]; then
   echo "=== the check above would have caught version 2026.12.28, which sent this when it started"

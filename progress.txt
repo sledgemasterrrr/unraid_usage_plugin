@@ -103,3 +103,11 @@ Started: 2026-12-28
   - Rests and limits must also apply after a failure: a failed comparison is as much work as a good one.
   - Docker ignores parameters it does not know. Put the API version in the path when a parameter keeps a request cheap.
 ---
+## 2026-12-29 - US-018 (third review round)
+- Codex: HOLD for one item. On request we still asked containerd for image sizes, which can look through every container in one go. Now it is never asked; the page says "not measured".
+- Also: Stop stays on the page while the service does not answer, and "measured" needs at least one real size.
+- Not changed: connecting to Docker has no deadline (new story US-019). A page left open from 2026.12.28 can show an error until it is reloaded.
+- Files changed: docker.rs, app.rs, usagelens.js, large-docker.sh, ARCHITECTURE.md
+- **Learnings for future iterations:**
+  - "One at a time" holds only if no other request does the same work in bulk. Check every request of a job, not just the main one.
+---

@@ -285,6 +285,21 @@
       "priority": 18,
       "passes": false,
       "notes": "Found on the first real server (Unraid 7.3.2, 79 containers, 97 images, btrfs): the web interface hung for minutes after the installation."
+    },
+    {
+      "id": "US-019",
+      "title": "A deadline for connecting to Docker",
+      "description": "As the owner, I want Usage Lens to notice a Docker that does not even accept connections, so that the page says so instead of waiting.",
+      "acceptanceCriteria": [
+        "Connecting to Docker's socket fails after a time limit when its queue is full, with a test that fills the queue",
+        "The lock still allows only what it allowed before",
+        "Someone other than the author reviewed it",
+        "./check.sh passes",
+        "CI is green on the commit"
+      ],
+      "priority": 19,
+      "passes": false,
+      "notes": "Found in the third review of US-018, older than that story. Only our own Docker page would wait: no extra load for the server, and it ends when Docker restarts."
     }
   ]
 }

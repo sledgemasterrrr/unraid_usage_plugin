@@ -70,7 +70,7 @@ them hang for minutes. So containers are only measured on request, one at a time
 as each step took. A stop is checked before every step, and a Docker that does not answer ends the
 job, because it may still be busy. Unasked, nothing but the list is read in the first 10 minutes,
 then only image sizes, and only from classic storage drivers, which wrote them down. containerd's
-store would look through every container for them. `/system/df` is never called without `type`;
+store can look through every container for them in one go, so it is never asked, not even on request. `/system/df` is never called without `type`;
 the version in its path makes a Docker that would ignore `type` refuse instead (older than 25, so
 Unraid 6.12 shows no image sizes).
 

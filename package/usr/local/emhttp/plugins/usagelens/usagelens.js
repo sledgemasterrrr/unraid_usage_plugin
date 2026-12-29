@@ -215,20 +215,26 @@
       f.fix.length > 0 && h('div', {}, h('b', {}, 'How to fix it'), h('ol', {}, f.fix.map(e => h('li', {}, e)))),
       f.commands.map(c => h('div', {}, h('div', { class: 'ul-row ul-small', style: { marginBottom: '4px' } }, tag(c.risk, RISK[c.risk]), h('span', {}, c.what)), h('div', { class: 'ul-cmd' }, h('code', {}, c.text), copyButton(c.text)))));
   }
-  let dockerTimer = 0;
+  let dockerTimer = 0, lastDocker = null;
   const askDocker = params => act('/docker', params).then(refresh);
   const HEAVY = 'To measure a container, Docker looks through its files. If Docker keeps its data on btrfs or ZFS, it even compares all of them with the image. Usage Lens does one container at a time and rests in between, but Docker and the server can still be slow meanwhile. With many containers this can take an hour or more. You can stop at any time.\n\nMeasure now?';
   function waitForDocker(delay) {
     dockerTimer = setTimeout(() => {
       if (state.tab !== 'docker') return;
-      if (document.hidden) waitForDocker(delay); else refresh();
+      if (document.hidden || !status) waitForDocker(delay); else refresh();
     }, delay);
   }
   async function docker() {
-    const d = await api('/docker');
+    let d, silent;
+    try { d = lastDocker = await api('/docker'); } catch (e) {
+      // Keep what was there: a measurement may still run, and then its Stop button is needed.
+      if (state.tab === 'docker') { clearTimeout(dockerTimer); waitForDocker(10000); }
+      if (!lastDocker || !lastDocker.job) throw e;
+      d = lastDocker; silent = e.message;
+    }
     clearTimeout(dockerTimer);
     if (!d.job) return [note('Usage Lens is being updated. Please reload this page in a minute.')]; // still the old service
-    if (d.job !== 'idle') waitForDocker(d.job === 'running' ? 10000 : 3000);
+    if (silent || d.job !== 'idle') waitForDocker(silent || d.job === 'running' ? 10000 : 3000);
     const known = d.containers.filter(c => c.layer_bytes !== null), missing = d.containers.length - known.length;
     const u = d.usage || {}, sum = (list, f) => list.reduce((n, x) => n + (f(x) || 0), 0), logs = Object.values(d.logs).reduce((a, b) => a + b, 0);
     const parts = [['Images', u.layers_bytes], [known.length && missing ? `Container data (${known.length} of ${d.containers.length} measured)` : 'Container data', known.length ? sum(known, c => c.layer_bytes) : null], ['Volumes', u.volumes ? sum(u.volumes, v => v.bytes) : null], ['Logs', Object.keys(d.logs).length ? logs : null]].map(p => [p[0], p[1] ?? null]);
@@ -236,6 +242,7 @@
     return [
       h('div', { class: 'ul-row ul-spread' }, h('span', { class: 'ul-muted' }, d.job === 'stopping' ? 'Stopping after this container…' : d.measuring ? `Measuring containers: ${d.measuring[0]} of ${d.measuring[1]} done` : d.job !== 'idle' ? 'Measuring starts…' : d.measured ? `Containers measured ${ago(d.measured, status.now)}` : 'Containers not measured yet'),
         d.job !== 'idle' ? h('button', { type: 'button', disabled: d.job === 'stopping', onclick: () => askDocker({ stop: 1 }) }, 'Stop') : h('button', { type: 'button', disabled: !!d.offline, onclick: () => confirm(HEAVY) && askDocker({ start: 1 }) }, 'Measure containers')),
+      silent && note('This may be out of date: Usage Lens did not answer just now. Trying again. ', silent),
       d.offline && note(d.offline),
       !known.length && d.job === 'idle' && !d.offline && note('Containers are measured only when you ask, because that is hard work for Docker. The Containers tab already shows which ones write the most to docker.img.'),
       d.measure_error && note('Not everything could be measured. ', d.measure_error),

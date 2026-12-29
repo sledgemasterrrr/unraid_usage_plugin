@@ -11,7 +11,7 @@ pub enum Query {
     /// One container with its main pid and what it wrote into its own layer. With btrfs and ZFS,
     /// Docker finds that out by comparing every file of the container with its image.
     Measure(ContainerId),
-    /// What this costs depends on [`ImageSizes`].
+    /// Only cheap where [`knows_image_sizes`] says so.
     Images,
     /// Docker adds up every file in every volume for this.
     Volumes,
@@ -276,30 +276,17 @@ pub fn parse_layer_bytes(body: &[u8]) -> Result<Option<u64>, String> {
     Ok(json(body)?["SizeRw"].as_u64())
 }
 
-/// How much work Docker has with [`Query::Images`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ImageSizes {
-    /// Classic storage: Docker wrote the sizes down when it downloaded the images.
-    Known,
-    /// containerd's store: older versions also look through every container.
-    Counted,
-    /// Every container would be compared with its image, all in one go.
-    TooSlow,
-}
-
-pub fn parse_info(body: &[u8]) -> Result<ImageSizes, String> {
+/// Whether Docker can answer [`Query::Images`] without work, from its answer to [`Query::Info`].
+/// Classic storage drivers wrote the sizes down when they downloaded the images. containerd's
+/// store may look through every container for it, all in one go: never ask that.
+pub fn knows_image_sizes(body: &[u8]) -> Result<bool, String> {
     let v = json(body)?;
     let driver = v["Driver"].as_str();
     let containerd = array(&v["DriverStatus"])
         .iter()
         .any(|pair| pair[0] == "driver-type" && string(&pair[1]).contains("snapshotter"));
-    Ok(match driver {
-        Some("overlayfs") if containerd => ImageSizes::Counted,
-        Some("overlay2" | "btrfs" | "zfs" | "fuse-overlayfs" | "vfs") if !containerd => {
-            ImageSizes::Known
-        }
-        _ => ImageSizes::TooSlow,
-    })
+    let classic = ["overlay2", "btrfs", "zfs", "fuse-overlayfs", "vfs"];
+    Ok(!containerd && driver.is_some_and(|d| classic.contains(&d)))
 }
 
 /// Why something could not be measured.
@@ -472,23 +459,22 @@ mod tests {
 
     #[test]
     fn image_sizes_are_only_asked_for_where_that_is_known_to_be_cheap() {
-        use ImageSizes::{Counted, Known, TooSlow};
         let classic = json!([["Backing Filesystem", "btrfs"], ["Btrfs", ""]]);
         let containerd = json!([["driver-type", "io.containerd.snapshotter.v1"]]);
-        for (driver, status, cost) in [
-            ("btrfs", &classic, Known),
-            ("zfs", &json!(null), Known),
-            ("overlay2", &classic, Known),
-            ("overlayfs", &containerd, Counted),
-            ("btrfs", &containerd, TooSlow),
-            ("zfs", &containerd, TooSlow),
-            ("overlayfs", &json!(null), TooSlow),
-            ("something new", &classic, TooSlow),
+        for (driver, status, known) in [
+            ("btrfs", &classic, true),
+            ("zfs", &json!(null), true),
+            ("overlay2", &classic, true),
+            ("overlayfs", &containerd, false),
+            ("btrfs", &containerd, false),
+            ("zfs", &containerd, false),
+            ("overlayfs", &json!(null), false),
+            ("something new", &classic, false),
         ] {
             let body = json!({"Driver": driver, "DriverStatus": status}).to_string();
-            assert_eq!(parse_info(body.as_bytes()), Ok(cost), "{body}");
+            assert_eq!(knows_image_sizes(body.as_bytes()), Ok(known), "{body}");
         }
-        assert_eq!(parse_info(b"{}"), Ok(TooSlow));
+        assert_eq!(knows_image_sizes(b"{}"), Ok(false));
         assert_eq!(parse_layer_bytes(br#"{"SizeRw":5}"#), Ok(Some(5)));
         assert_eq!(parse_layer_bytes(br#"{"SizeRw":-1}"#), Ok(None));
         assert_eq!(parse_layer_bytes(b"{}"), Ok(None));
