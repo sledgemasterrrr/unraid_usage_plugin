@@ -1,6 +1,6 @@
 (function () {
   'use strict';
-  const { h, bytes, signed, count, when, ago, api, setOffset, matchTheme, chart, legend } = window.UsageLens;
+  const { h, bytes, signed, count, when, ago, api, setOffsets, offsetAt, matchTheme, chart, legend } = window.UsageLens;
   const root = document.getElementById('usagelens');
   if (!root) return;
   matchTheme(root);
@@ -24,6 +24,7 @@
       h('thead', {}, h('tr', {}, columns.map(c => h('th', { class: c.right && 'ul-r', title: c.title, style: c.width && { width: c.width } }, c.name)))),
       h('tbody', {}, rows.map(r => h('tr', {}, r.map((cell, i) => h('td', { class: [columns[i].right && 'ul-r ul-num', columns[i].path && 'ul-path'].filter(Boolean).join(' ') }, cell)))))));
   }
+  const largest = list => list.reduce((a, b) => Math.max(a, b), 1);
   const link = (text, action) => h('button', { class: 'ul-link', type: 'button', onclick: action }, text);
   function copyButton(text) {
     const button = h('button', { type: 'button' }, 'Copy');
@@ -73,7 +74,7 @@
   function pick(id) {
     state.range = id;
     if (id === 'custom' && !state.from) {
-      const day = t => new Date((t + status.offset) * 1000).toISOString().slice(0, 10);
+      const day = t => new Date((t + offsetAt(t)) * 1000).toISOString().slice(0, 10);
       state.from = day(status.now - 6 * 86400); state.to = day(status.now);
     }
     refresh();
@@ -104,7 +105,7 @@
       section('Folders that changed most', r.folders && h('span', { class: 'ul-muted ul-small' }, `scan of ${when(r.folders.from, 'date')} compared with ${when(r.folders.to, 'date')}`),
         r.folders && r.folders.rows.length
           ? table([{ name: 'Folder', path: true }, { name: 'Change', right: true }, { name: 'Size now', right: true }], r.folders.rows.slice(0, 12).map(f => [link(f[0], () => { state.path = f[0]; go('folders'); }), (f[1] === null ? 'at least ' : '') + signed(f[2]), f[1] === null ? 'under ' + bytes(r.folders.floor) : bytes(f[1])]))
-          : note(r.folders ? 'No folder changed noticeably between these scans.' : 'This needs folder scans from two different days. It will fill in after the next daily scan.')),
+          : note(r.folders ? 'No folder changed noticeably between these scans.' : 'This needs complete folder scans from two different days with the same settings. It fills in after the next one.')),
       section('Disks', null, table([{ name: 'Disk' }, { name: 'State' }, { name: 'Used', width: '22%' }, { name: 'Free', right: true }, { name: 'Added', right: true }, { name: 'Removed', right: true }, { name: 'Read', right: true }, { name: 'Written', right: true }],
         disks.map(d => { const c = byDisk[d.name] || { added: 0, removed: 0 }, t = io[d.name] || { read: 0, write: 0 }; return [d.name, d.asleep ? 'asleep' : 'awake', h('div', { class: 'ul-meter', title: `${bytes(d.size - d.free)} of ${bytes(d.size)}` }, h('i', { style: { width: (d.size ? (d.size - d.free) / d.size * 100 : 0) + '%' } })), bytes(d.free), bytes(c.added), bytes(c.removed), bytes(t.read), bytes(t.write)]; }))),
       h('p', { class: 'ul-muted ul-small' }, 'Added and removed are measured by comparing free space every 5 minutes. Data added and deleted within the same 5 minutes cancels out. Moves between cache and array count for each disk but not for the total.')];
@@ -126,7 +127,7 @@
     h('button', { type: 'button', 'aria-pressed': String(state[key] === id), onclick: () => { state[key] = id; refresh(); } }, name)));
   async function containers() {
     const r = await api('/report', rangeParams());
-    const way = state.way, get = c => PLACES[state.place][1](c, way), list = r.containers.slice().sort((a, b) => get(b) - get(a)), max = Math.max(1, ...list.map(get));
+    const way = state.way, get = c => PLACES[state.place][1](c, way), list = r.containers.slice().sort((a, b) => get(b) - get(a)), max = largest(list.map(get));
     const parts = [rangeBar(), coverage(r)];
     if (!list.length) return parts.concat(note('No container traffic recorded for this period.'));
     parts.push(h('div', { class: 'ul-row ul-gap' }, choice('way', Object.entries(WAYS)), h('span', { class: 'ul-muted' }, 'ranked by'), choice('place', Object.entries(PLACES).map(([id, p]) => [id, p[0]]))));
@@ -145,18 +146,20 @@
   }
 
   async function folders() {
-    const tree = await api('/tree', { path: state.path }), max = Math.max(1, ...tree.entries.map(e => e.bytes));
+    const tree = await api('/tree', { path: state.path }), max = largest(tree.entries.map(e => e.bytes));
     const names = state.path.split('/').filter(Boolean);
     const open = path => { state.path = path; refresh(); };
     const crumbs = h('div', { class: 'ul-row' }, link('All shares', () => open('')), names.map((n, i) => [h('span', { class: 'ul-muted' }, '/'), link(n, () => open(names.slice(0, i + 1).join('/')))]));
     const scanned = Object.values(status.scans);
     if (!scanned.length) return [note('Folders have not been measured yet. The first scan starts by itself shortly after the array starts, or press Scan now.')];
     const oldest = Math.min(...scanned.map(x => x.finished)), missing = status.storage.disks.filter(d => !status.scans[d.name]).map(d => d.name);
+    const unreadable = Object.keys(status.scans).filter(d => status.scans[d].unreadable > 0);
     const rows = tree.entries.map(e => [e.deeper ? link(e.name, () => open([...names, e.name].join('/'))) : e.name, bar(e.bytes, max), bytes(e.bytes), count(e.files), e.newest ? when(e.newest, 'date') : '', e.disks.map(d => d[0]).join(', ')]);
     if (tree.rest_bytes > 0) rows.push([h('span', { class: 'ul-muted' }, 'Files here and small folders'), bar(tree.rest_bytes, max), bytes(tree.rest_bytes), '', '', '']);
     return [crumbs,
       missing.length > 0 && note('Not included yet: ', missing.join(', '), '. Sleeping disks are not woken for a scan.', ' ', link('Scan all disks, including sleeping ones', () => confirm('This wakes every sleeping disk once. Continue?') && act('/scan', { wake: 1 }))),
-      Object.values(status.scans).some(x => x.incomplete) && note('One of the disks holds so many files that a memory limit was reached. Its totals may be slightly off.'),
+      Object.values(status.scans).some(x => x.incomplete) && note('One of the disks holds so many files that a memory limit was reached. Some folders are not listed.'),
+      unreadable.length > 0 && note('Some folders could not be read on ', unreadable.join(', '), '. Check that disk for file system errors. Folder changes over time are not recorded until this is solved.'),
       h('div', { class: 'ul-tiles' }, tile(names.length ? names[names.length - 1] : 'All shares', bytes(tree.bytes), `${count(tree.files)} files, measured ${ago(oldest, status.now)}`)),
       table([{ name: 'Folder', path: true }, { name: '', width: '28%' }, { name: 'Size', right: true }, { name: 'Files', right: true }, { name: 'Last change', right: true }, { name: 'On' }], rows)];
   }
@@ -211,13 +214,18 @@
       f.fix.length > 0 && h('div', {}, h('b', {}, 'How to fix it'), h('ol', {}, f.fix.map(e => h('li', {}, e)))),
       f.commands.map(c => h('div', {}, h('div', { class: 'ul-row ul-small', style: { marginBottom: '4px' } }, tag(c.risk, RISK[c.risk]), h('span', {}, c.what)), h('div', { class: 'ul-cmd' }, h('code', {}, c.text), copyButton(c.text)))));
   }
+  let remeasure = null, dockerTimer = 0;
   async function docker() {
     const d = await api('/docker');
+    // Until the answer to "Measure again" is in, keep looking.
+    if (d.measured !== (remeasure && remeasure.before) || Date.now() > remeasure.until) remeasure = d.measuring ? remeasure : null;
+    clearTimeout(dockerTimer);
+    if (d.measuring || remeasure) dockerTimer = setTimeout(() => { if (state.tab === 'docker' && !document.hidden) refresh(); }, 3000);
     const u = d.usage, sum = (list, f) => list.reduce((n, x) => n + (f(x) || 0), 0), logs = Object.values(d.logs).reduce((a, b) => a + b, 0);
     const parts = u ? [['Images', u.layers_bytes], ['Container data', sum(d.containers, c => c.layer_bytes)], ['Volumes', sum(u.volumes, v => v.bytes)], ['Build cache', u.build_cache_bytes], ['Logs', logs]] : [];
-    const max = Math.max(1, ...parts.map(p => p[1]));
+    const max = largest(parts.map(p => p[1]));
     return [
-      h('div', { class: 'ul-row ul-spread' }, h('span', { class: 'ul-muted' }, d.measuring ? 'Measuring now…' : d.measured ? `Sizes measured ${ago(d.measured, status.now)}` : 'Not measured yet'), h('button', { type: 'button', disabled: d.measuring, onclick: () => act('/docker', {}) }, 'Measure again')),
+      h('div', { class: 'ul-row ul-spread' }, h('span', { class: 'ul-muted' }, d.measuring ? 'Measuring now…' : d.measured ? `Sizes measured ${ago(d.measured, status.now)}` : 'Not measured yet'), h('button', { type: 'button', disabled: d.measuring, onclick: () => { remeasure = { before: d.measured, until: Date.now() + 90000 }; act('/docker', {}).then(refresh); } }, 'Measure again')),
       d.offline && note(d.offline),
       d.measure_error && note('The last measurement failed: ', d.measure_error, d.measured ? '. Older sizes are shown.' : ''),
       h('div', { class: 'ul-two' },
@@ -244,7 +252,7 @@
   }
   async function poll() {
     try {
-      status = await api('/status'); setOffset(status.offset); drawHead(); return true;
+      status = await api('/status'); setOffsets(status.offsets); drawHead(); return true;
     } catch (e) {
       head.replaceChildren(note('Usage Lens is not answering: ', e.message, ' It runs while the array is started. ', h('a', { href: '/Settings/UsageLensSettings' }, 'Open settings')));
       body.replaceChildren(); status = null; return false;

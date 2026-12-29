@@ -15,8 +15,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub const FOLD_BYTES: u64 = 50 << 20;
+/// Leaving out folders larger than this is worth telling.
+const INCOMPLETE_FOLD: u64 = 1 << 30;
 /// Deeper folders are still counted, but shown as part of their ancestor.
 const MAX_DEPTH: usize = 64;
+/// Top-level folders are listed even if small, but not without end.
+const MAX_SHARES: usize = 500;
 /// Work this long, then rest and look around.
 const BURST: Duration = Duration::from_millis(50);
 /// Snapshots repeat data that is already counted.
@@ -45,6 +49,12 @@ pub struct BigFile {
     pub path: String,
 }
 
+impl Folder {
+    fn memory(&self) -> usize {
+        size_of::<Self>() + self.name.len()
+    }
+}
+
 impl BigFile {
     fn memory(&self) -> usize {
         size_of::<Self>() + self.path.len()
@@ -58,19 +68,23 @@ pub struct DiskScan {
     /// `files` is complete from this size up.
     pub min_size: u64,
     pub unreadable: u64,
-    /// A limit was reached, so the totals may be slightly off.
+    /// A limit was reached, so totals or subfolders are not complete.
     pub incomplete: bool,
     pub finished: Time,
     pub seconds: u64,
     /// The disk's free space right after the scan, to tell later whether it is still valid.
     pub free: u64,
+    /// The devices scanned, to notice another disk under the same name.
+    pub devices: Vec<String>,
+    /// Identifies what was left out on request.
+    pub rules: u32,
 }
 
 /// Memory limits for one disk.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     pub file_bytes: usize,
-    pub folders: usize,
+    pub folder_bytes: usize,
     pub hardlinks: usize,
     /// Folder names waiting to be visited.
     pub pending_bytes: usize,
@@ -82,7 +96,7 @@ impl Limits {
         let share = |total: usize| total / count.max(1);
         Self {
             file_bytes: share(40 << 20),
-            folders: share(200_000),
+            folder_bytes: share(30 << 20),
             hardlinks: 500_000,
             pending_bytes: 32 << 20,
         }
@@ -127,8 +141,8 @@ struct Walk<'a> {
     largest: BinaryHeap<Reverse<BigFile>>,
     file_bytes: usize,
     pending_bytes: usize,
-    /// Folders kept so far, and the size from which they are kept.
-    folders: usize,
+    /// Memory used by the folders kept so far, and the size from which they are kept.
+    folder_bytes: usize,
     fold: u64,
     min_size: u64,
     unreadable: u64,
@@ -148,7 +162,7 @@ pub fn scan(mount: &Path, now: Time, options: &Options, gate: Gate) -> Option<Di
         largest: BinaryHeap::new(),
         file_bytes: 0,
         pending_bytes: 0,
-        folders: 0,
+        folder_bytes: 0,
         fold: FOLD_BYTES,
         min_size: options.min_file,
         unreadable: 0,
@@ -172,7 +186,6 @@ pub fn scan(mount: &Path, now: Time, options: &Options, gate: Gate) -> Option<Di
             } else if let Some(child) = walk.read_folder(&path, printable(&name)).ok()? {
                 stack.push(child);
             } else {
-                walk.unreadable += 1;
                 path.pop();
             }
             continue;
@@ -187,40 +200,41 @@ pub fn scan(mount: &Path, now: Time, options: &Options, gate: Gate) -> Option<Di
         parent.folder.bytes += done.bytes;
         parent.folder.files += done.files;
         parent.folder.newest = parent.folder.newest.max(done.newest);
-        let is_share = depth == 2 && parent.folder.children.len() < 10_000;
+        let is_share = depth == 2 && parent.folder.children.len() < MAX_SHARES;
         if is_share || (done.bytes >= walk.fold && depth <= MAX_DEPTH) {
+            walk.folder_bytes += done.memory();
             parent.folder.children.push(done);
-            walk.folders += 1;
-            while walk.folders > options.limits.folders && walk.fold < u64::MAX / 2 {
+            while walk.folder_bytes > options.limits.folder_bytes && walk.fold < u64::MAX / 2 {
                 walk.fold *= 2;
-                walk.folders = 0;
+                walk.incomplete |= walk.fold > INCOMPLETE_FOLD;
+                walk.folder_bytes = 0;
                 for (level, frame) in stack.iter_mut().enumerate() {
-                    walk.folders += fold_small(&mut frame.folder, walk.fold, level == 0);
+                    walk.folder_bytes += fold_small(&mut frame.folder, walk.fold, level == 0);
                 }
             }
         }
     }
 }
 
-/// Drop subfolders below `min`, whose sizes their parents already include. Returns how many
-/// remain. Recursion is bounded by [`MAX_DEPTH`].
+/// Drop subfolders below `min`, whose sizes their parents already include. Returns the
+/// memory still used. Recursion is bounded by [`MAX_DEPTH`].
 fn fold_small(folder: &mut Folder, min: u64, is_root: bool) -> usize {
     folder.children.retain(|c| is_root || c.bytes >= min);
     folder.children.shrink_to_fit();
     let below = folder.children.iter_mut();
-    below.map(|c| 1 + fold_small(c, min, false)).sum()
+    below.map(|c| c.memory() + fold_small(c, min, false)).sum()
 }
 
 fn pending_memory(name: &OsStr) -> usize {
     size_of::<OsString>() + name.len()
 }
 
-/// Names on Linux are bytes, not text. Bytes that are not valid text become `\xNN`, so two
-/// different names never look the same.
+/// Names on Linux are bytes, not text. Bytes that are not valid text become `\xNN`. So does the
+/// backslash of a name that already looks like that, so two names never become the same.
 pub fn printable(name: &OsStr) -> String {
     let mut out = String::with_capacity(name.len());
     for chunk in name.as_bytes().utf8_chunks() {
-        out.push_str(chunk.valid());
+        out.push_str(&chunk.valid().replace("\\x", "\\x5Cx"));
         for byte in chunk.invalid() {
             out.push_str(&format!("\\x{byte:02X}"));
         }
@@ -228,29 +242,39 @@ pub fn printable(name: &OsStr) -> String {
     out
 }
 
-/// List a folder only if its path really leads there. Opening by path follows symlinks in the
-/// middle, so a folder swapped for a link during the scan could send us to another disk; the
-/// kernel's own name for the opened folder shows that.
+/// Open `mount/relative` one folder at a time without ever following a link, so a folder
+/// swapped for a link during the scan cannot send us to, or wake up, another disk. Each step
+/// starts from the folder already open, which also allows paths longer than the kernel's limit.
 #[cfg(target_os = "linux")]
-fn open_folder(path: &Path) -> Option<std::fs::ReadDir> {
+fn open_folder(mount: &Path, relative: &Path) -> std::io::Result<std::fs::ReadDir> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
-    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
-    let folder = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(path)
-        .ok()?;
-    let handle = PathBuf::from(format!("/proc/self/fd/{}", folder.as_raw_fd()));
-    if std::fs::read_link(&handle).ok()?.as_os_str() != path.as_os_str() {
-        return None;
+    let open = |path: &Path| {
+        #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)
+    };
+    let handle = |f: &std::fs::File| PathBuf::from(format!("/proc/self/fd/{}", f.as_raw_fd()));
+    let mut folder = open(mount)?;
+    for name in relative {
+        folder = open(&handle(&folder).join(name))?;
     }
-    std::fs::read_dir(handle).ok()
+    std::fs::read_dir(handle(&folder))
 }
 
 #[cfg(not(target_os = "linux"))]
-fn open_folder(path: &Path) -> Option<std::fs::ReadDir> {
-    std::fs::read_dir(path).ok()
+fn open_folder(mount: &Path, relative: &Path) -> std::io::Result<std::fs::ReadDir> {
+    std::fs::read_dir(mount.join(relative))
+}
+
+/// Deleted, moved or replaced since it was listed. Normal on a server in use.
+fn vanished(e: &std::io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)
+    )
 }
 
 impl Walk<'_> {
@@ -281,14 +305,12 @@ impl Walk<'_> {
 
     /// `Ok(None)` if the folder cannot be read.
     fn read_folder(&mut self, relative: &Path, name: String) -> Result<Option<Frame>, Cancelled> {
-        // Joining an empty path would add a slash, which the kernel's name does not have.
-        let path = if relative.as_os_str().is_empty() {
-            self.mount.to_owned()
-        } else {
-            self.mount.join(relative)
-        };
-        let Some(entries) = open_folder(&path) else {
-            return Ok(None);
+        let entries = match open_folder(self.mount, relative) {
+            Ok(entries) => entries,
+            Err(e) => {
+                self.unreadable += u64::from(!vanished(&e));
+                return Ok(None);
+            }
         };
         let mut frame = Frame {
             folder: Folder {
@@ -319,7 +341,7 @@ impl Walk<'_> {
                     self.add_file(&mut frame.folder, relative, &entry.file_name(), &meta)
                 }
                 Ok(_) => {}
-                Err(_) => self.unreadable += 1, // deleted since the listing, or damaged
+                Err(e) => self.unreadable += u64::from(!vanished(&e)),
             }
         }
         Ok(Some(frame))
@@ -390,6 +412,8 @@ impl Walk<'_> {
             finished: now + seconds as Time,
             seconds,
             free: 0,
+            devices: Vec::new(),
+            rules: 0,
         }
     }
 }
@@ -548,11 +572,13 @@ mod tests {
         let outside = fixture("swap-outside");
         file(outside.join("b/secret"), 5000);
         file(dir.join("a/b/ok"), 5000);
-        assert!(open_folder(&dir.join("a/b")).is_some());
+        let open = |path: &str| open_folder(&dir, Path::new(path));
+        assert!(open("a/b").is_ok());
         fs::rename(dir.join("a"), dir.join("moved")).unwrap();
         std::os::unix::fs::symlink(&outside, dir.join("a")).unwrap();
-        assert!(open_folder(&dir.join("a")).is_none());
-        assert!(open_folder(&dir.join("a/b")).is_none());
+        assert!(vanished(&open("a").unwrap_err()));
+        assert!(vanished(&open("a/b").unwrap_err()));
+        assert!(open("moved/b").is_ok());
     }
 
     #[test]
@@ -611,7 +637,7 @@ mod tests {
         let mut root = leaf(100);
         root.children = vec![leaf(5), leaf(95)];
         root.children[1].children = vec![leaf(90), leaf(5)];
-        assert_eq!(fold_small(&mut root, 50, true), 3);
+        assert_eq!(fold_small(&mut root, 50, true), 3 * size_of::<Folder>());
         assert_eq!(
             (root.children.len(), root.children[1].children.len()),
             (2, 1)
@@ -624,6 +650,8 @@ mod tests {
         assert_eq!(name("Zoë".as_bytes()), "Zoë");
         assert_eq!(name(b"a\xff.mkv"), "a\\xFF.mkv");
         assert_ne!(name(b"a\xff"), name(b"a\xfe"));
+        assert_ne!(name(b"a\xff"), name(b"a\\xFF"));
+        assert_eq!(name(b"plain\\name"), "plain\\name");
     }
 
     #[test]

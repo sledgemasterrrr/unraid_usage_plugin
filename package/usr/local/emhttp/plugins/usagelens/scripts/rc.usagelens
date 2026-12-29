@@ -7,13 +7,22 @@ RUN=/var/run/usagelens
 PIDFILE=$RUN/usagelens.pid
 CONFIG=/boot/config/plugins/usagelens
 
-# The files below are only touched inside a real folder that belongs to root alone.
+# Everything below stays inside a real folder that belongs to root alone, and only replaces
+# files of the kind we make ourselves.
 private_folder() {
-  [[ -e $RUN || -L $RUN ]] || mkdir -m 700 "$RUN" || return 1
+  mkdir -m 700 "$RUN" 2>/dev/null # fails if it exists, which the checks below judge
   if [[ -L $RUN || ! -d $RUN || $(stat -c '%u %a' "$RUN") != "0 700" ]]; then
     echo "$RUN is not a private folder of root. It was left alone; Usage Lens will not start."
     return 1
   fi
+}
+
+# Our own leftovers from an unclean stop.
+clean_up() {
+  local sock=$RUN/usagelens.sock
+  if [[ -L $PIDFILE || ( -e $PIDFILE && ! -f $PIDFILE ) ]]; then return 1; fi
+  if [[ -L $sock || ( -e $sock && ! -S $sock ) ]]; then return 1; fi
+  rm -f "$PIDFILE" "$sock"
 }
 
 # Prints "pid start-time", which names one process for good, even if its number is reused.
@@ -42,11 +51,20 @@ start() {
     return 0
   fi
   mkdir -p "$CONFIG" || return 1
-  # Our own leftovers from an unclean stop.
-  rm -f "$RUN/usagelens.sock" "$PIDFILE"
+  # The file for the process number must exist before there is a process to lose track of.
+  if ! clean_up || ! (set -C; : >"$PIDFILE"); then
+    echo "Something unexpected is in $RUN. It was left alone; Usage Lens will not start."
+    return 1
+  fi
   cd / || return 1
-  setsid "$DAEMON" </dev/null 9>&- > >(exec logger -t usagelens >/dev/null 2>&1 9>&-) 2>&1 &
-  echo $! >"$PIDFILE"
+  local child
+  setsid "$DAEMON" </dev/null 9<&- > >(exec logger -t usagelens >/dev/null 2>&1 9<&-) 2>&1 &
+  child=$!
+  if ! echo "$child" >"$PIDFILE"; then
+    kill -KILL "$child"
+    echo "Could not write $PIDFILE; Usage Lens was stopped again."
+    return 1
+  fi
   sleep 0.5
   if [[ -z $(running) ]]; then
     echo "Usage Lens did not start. See the system log for the reason."
@@ -56,7 +74,7 @@ start() {
 }
 
 stop() {
-  local id signal
+  local id signal i
   id=$(running)
   if [[ -z $id ]]; then
     echo "Usage Lens is not running."
@@ -65,9 +83,9 @@ stop() {
   # KILL is safe: it only ever reads, and its history survives an interrupted save.
   for signal in TERM KILL; do
     [[ $(running) == "$id" ]] && kill -"$signal" "${id% *}" 2>/dev/null
-    for _ in {1..25}; do
+    for ((i = 0; i < 20; i++)); do
       if [[ $(running) != "$id" ]]; then
-        rm -f "$PIDFILE"
+        clean_up
         echo "Usage Lens stopped."
         return 0
       fi
@@ -81,10 +99,19 @@ stop() {
 if [[ $1 == status ]]; then
   if [[ -n $(running) ]]; then echo "running"; exit 0; else echo "stopped"; exit 1; fi
 fi
+# Whoever called us may have files open, even on a disk. Do not pass them on.
+for fd in "/proc/$$/fd/"*; do
+  fd=${fd##*/}
+  if ((fd > 2 && fd != 255)); then eval "exec $fd<&-"; fi # 255 is this script
+done
 private_folder || exit 1
-# One at a time: a stop must never overtake a start.
-exec 9>"$RUN/lock"
-flock -w 20 9 || { echo "Another start or stop is still busy."; exit 1; }
+# One at a time: a stop must never overtake a start. The lock is on the folder itself, so
+# there is no lock file. A start holds it for half a second, so a stop need not wait long.
+exec 9<"$RUN"
+if ! flock -w 3 9 && [[ $1 != stop ]]; then
+  echo "Another start or stop is still busy."
+  exit 1
+fi
 case "$1" in
   start) start ;;
   stop) stop ;;

@@ -10,6 +10,9 @@ use std::sync::Arc;
 /// Latest scan per disk name. Cheap to clone, so answering does not hold up the sampler.
 pub type Scans = BTreeMap<String, Arc<DiskScan>>;
 
+/// More than anyone reads; the rest is summed up.
+const MAX_ENTRIES: usize = 1000;
+
 #[derive(Debug, Default, PartialEq, Serialize)]
 pub struct Entry {
     pub name: String,
@@ -64,6 +67,7 @@ pub fn list(scans: &Scans, path: &str) -> Listing {
     }
     out.entries = entries.into_values().collect();
     out.entries.sort_by_key(|e| Reverse(e.bytes));
+    out.entries.truncate(MAX_ENTRIES);
     out.rest_bytes = out.bytes - out.entries.iter().map(|e| e.bytes).sum::<u64>();
     out
 }

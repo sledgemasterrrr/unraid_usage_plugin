@@ -67,10 +67,15 @@ fn run() -> Result<(), String> {
     })?;
 
     sys::catch_stop_signals();
-    let history = store
-        .load()
-        .and_then(|b| History::decode(&b))
-        .filter(History::is_consistent);
+    let history = match store.load() {
+        None => None,
+        // Saving would replace it, so leave it for the version that can read it.
+        Some(bytes) => Some(
+            History::decode(&bytes)
+                .filter(History::is_consistent)
+                .ok_or("the saved history comes from another version; it was not touched")?,
+        ),
+    };
     let app = App::new(config, args.roots, history.unwrap_or_default());
     app.restore_scans(&cache);
     eprintln!("running read-only; the kernel now refuses any change to files");

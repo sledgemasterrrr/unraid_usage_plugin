@@ -84,7 +84,7 @@ fingerprint() { find /mnt/disk1 /mnt/cache -printf '%p %s %m %U %T@ %C@ %A@ %i\n
 
 step "start"
 echo 'MIN_FILE_MB="100"' > "$data/usagelens.cfg"
-start() { "$bin" --data "$data" --socket "$sock" --emhttp "$emhttp" 2>>"$work/log" & pid=$!; }
+start() { "$bin" --data "$data" --socket "$sock" --emhttp "$emhttp" 2> >(cat >>"$work/log") & pid=$!; }
 # Hand over a writable file and a folder on a disk, as a careless caller might.
 echo precious > /mnt/disk1/handed-over
 before=$(fingerprint)
@@ -107,6 +107,11 @@ for t in "/proc/$pid/task/"*; do grep -q '^Seccomp:.*2' "$t/status" || fail "thr
 kept=$(find "/proc/$pid/fd" "/proc/$broker/fd" -lname '/mnt/*')
 [[ -z $kept ]] || fail "kept a file it was handed: $kept"
 ls -l "/proc/$pid/fd" "/proc/$broker/fd"
+
+echo "stderr" > /mnt/disk1/handed-over
+before=$(fingerprint)
+"$bin" --data "$work/nothing" 2>>/mnt/disk1/handed-over && fail "started without a data folder"
+[[ $(fingerprint) == "$before" ]] || fail "wrote messages into a file on a disk"
 
 step "folder scan and search"
 wait_for 60 "sees both disks" 'GET /status' '.storage.disks | length == 2'
@@ -171,8 +176,24 @@ ln -s "$work/elsewhere" /var/run/usagelens
 ! "$rc" start || fail "followed a planted link"
 [[ $(stat -c %a "$work/elsewhere") == 755 && $(cat "$work/elsewhere/usagelens.pid") == keep ]] || fail "changed the link target"
 rm /var/run/usagelens
+for trap in link hardlink folder; do
+  mkdir -m 700 /var/run/usagelens; echo precious > "$work/precious"
+  case $trap in
+    link) ln -s "$work/precious" /var/run/usagelens/usagelens.pid; ln -s "$work/precious" /var/run/usagelens/lock ;;
+    hardlink) echo precious > /var/run/precious; ln /var/run/precious /var/run/usagelens/lock; mkdir /var/run/usagelens/usagelens.pid ;;
+    folder) mkdir /var/run/usagelens/usagelens.pid ;;
+  esac
+  ! "$rc" start || fail "started over a planted $trap"
+  ! pgrep -x usagelensd || fail "left a process behind"
+  [[ $(cat "$work/precious") == precious && $(cat /var/run/precious 2>/dev/null || echo precious) == precious ]] || fail "changed the target of a $trap"
+  rm -r /var/run/usagelens
+done
+exec 7</mnt/disk1
 for _ in 1 2 3 4; do "$rc" start & done; wait
 [[ $(pgrep -xc usagelensd) == 2 ]] || fail "expected one daemon and one broker"
+exec 7<&-
+held=$(find /proc/[0-9]*/fd -lname '/mnt/disk1' 2>/dev/null || true)
+[[ -z $held ]] || fail "a disk is kept busy by $held"
 "$rc" status; "$rc" restart
 [[ $(pgrep -xc usagelensd) == 2 ]] || fail "restart left something behind"
 time "$rc" stop

@@ -8,7 +8,7 @@ use crate::history::{History, Range};
 use crate::library::{self, Scans};
 use crate::model::*;
 use crate::scan::DiskScan;
-use crate::store::{Cache, Store};
+use crate::store::{crc32, Cache, Store};
 use crate::telemetry::Telemetry;
 use crate::{scan, sys, unraid};
 use serde::Serialize;
@@ -36,6 +36,8 @@ const MOVER: u8 = 2;
 const GROWTH_FLOOR: u64 = 1 << 30;
 /// A disk whose free space moved less than this since its scan still looks the same.
 const UNCHANGED: u64 = 100 << 20;
+/// Pause after a scan that did not finish, before trying that disk again by itself.
+const SCAN_RETRY: Duration = Duration::from_secs(3600);
 const DOCKER_ROOT: &str = "/var/lib/docker";
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -62,6 +64,13 @@ pub struct DockerState {
     /// When sizes were last measured.
     pub measured: Time,
     pub measuring: bool,
+}
+
+enum ScanResult {
+    /// Not due, or the disk is asleep.
+    NotNow,
+    Failed,
+    Done,
 }
 
 #[derive(Default)]
@@ -276,8 +285,15 @@ impl App {
             .unwrap_or(0.0);
         let wait = Duration::from_secs(if uptime < 1800.0 { 600 } else { 10 });
         let up = Instant::now();
+        let mut failed: HashMap<String, Instant> = HashMap::new();
+        let mut restored = true;
         while !sys::stopping() {
             nap(5);
+            if restored && self.state().storage.array_started {
+                self.forget_other_disks();
+                restored = false;
+            }
+            self.correct_scan_times();
             let request = self.scan_request.swap(0, Relaxed);
             if request == 0 && up.elapsed() < wait {
                 continue;
@@ -287,11 +303,71 @@ impl App {
                 state.storage.disks.iter().map(|d| d.name.clone()).collect()
             };
             for name in names {
-                if self.scan_disk(&name, request) {
-                    self.keep_scans(cache);
+                let resting = failed.get(&name).is_some_and(|t| t.elapsed() < SCAN_RETRY);
+                if request == 0 && resting {
+                    continue;
+                }
+                match self.scan_disk(&name, request) {
+                    ScanResult::NotNow => {}
+                    ScanResult::Failed => drop(failed.insert(name, Instant::now())),
+                    ScanResult::Done => {
+                        failed.remove(&name);
+                        self.forget_other_disks();
+                        self.record_growth();
+                        self.keep_scans(cache);
+                    }
                 }
             }
             self.state().scan = ScanStatus::default();
+        }
+    }
+
+    /// Drop results of disks that are gone or were replaced.
+    fn forget_other_disks(&self) {
+        let State { storage, scans, .. } = &mut *self.state();
+        scans.retain(|name, scan| {
+            let same = |d: &Disk| d.name == *name && d.devices == scan.devices;
+            storage.disks.iter().any(same)
+        });
+    }
+
+    /// After the clock was set back, a scan can seem to lie in the future.
+    fn correct_scan_times(&self) {
+        let now = now();
+        for scan in self.state().scans.values_mut() {
+            if scan.finished > now + 60 {
+                Arc::make_mut(scan).finished = now;
+            }
+        }
+    }
+
+    /// Identifies the folders left out, so scans with other settings are not compared.
+    fn scan_rules(&self) -> u32 {
+        use std::os::unix::ffi::OsStrExt;
+        let names = self.config.exclude.iter().map(|p| p.as_os_str().as_bytes());
+        crc32(&names.flat_map(|n| [n, b"\0"]).collect::<Vec<_>>())
+    }
+
+    /// Compare folders over time only when every disk's part is complete and up to date.
+    /// Otherwise a folder moved between disks would count twice, and one that could not be
+    /// read would look deleted.
+    fn record_growth(&self) {
+        let (now, rules) = (now(), self.scan_rules());
+        let State {
+            storage,
+            scans,
+            history,
+            ..
+        } = &mut *self.state();
+        let usable = |d: &Disk| {
+            scans.get(&d.name).is_some_and(|scan| {
+                let current = !self.is_due(scan, now) || scan.free.abs_diff(d.free) < UNCHANGED;
+                current && !scan.incomplete && scan.unreadable == 0 && scan.rules == rules
+            })
+        };
+        if storage.disks.iter().all(usable) {
+            let sizes = library::folder_sizes(scans, GROWTH_FLOOR);
+            history.record_folders(now, &sys::utc_offset, sizes, GROWTH_FLOOR, rules);
         }
     }
 
@@ -305,31 +381,30 @@ impl App {
     }
 
     fn is_due(&self, scan: &DiskScan, now: Time) -> bool {
-        let last = scan.finished.min(now); // the clock may have been set back
-        let next = self.config.next_scan(last, sys::utc_offset(now));
+        let next = self.config.next_scan(scan.finished, sys::utc_offset(now));
         next.is_some_and(|t| now >= t)
     }
 
-    /// Scan one disk if it is due or asked for. True if there are new results.
-    fn scan_disk(&self, name: &str, request: u8) -> bool {
+    /// Scan one disk if it is due or asked for.
+    fn scan_disk(&self, name: &str, request: u8) -> ScanResult {
         let wake = self.config.wake_disks || request == 2;
         let automatic = self.config.schedule != Schedule::Manual;
         let last = self.state().scans.get(name).cloned();
         let due = last.map_or(automatic, |scan| self.is_due(&scan, now()));
         if request == 0 && !due {
-            return false;
+            return ScanResult::NotNow;
         }
         let Some(mut disk) = self.may_read(name, wake) else {
-            return false;
+            return ScanResult::NotNow;
         };
         // Wait here first: after a long wait the disk may be asleep, or another disk.
         if self.hold.load(Relaxed) != 0 {
             if !self.wait_for_quiet(name, &scan::Progress::default(), wake) {
-                return false;
+                return ScanResult::NotNow;
             }
             match self.may_read(name, wake) {
                 Some(fresh) => disk = fresh,
-                None => return false,
+                None => return ScanResult::NotNow,
             }
         }
         let mounts =
@@ -340,7 +415,7 @@ impl App {
             .filter_map(scan::parse_mount)
             .any(|(point, ..)| point == disk.mount)
         {
-            return false;
+            return ScanResult::Failed;
         }
         let options = scan::Options {
             min_file: self.config.min_file_mb << 20,
@@ -351,34 +426,19 @@ impl App {
         };
         let mut gate = |progress: &scan::Progress| self.wait_for_quiet(name, progress, wake);
         let Some(mut result) = scan::scan(&disk.mount, now(), &options, &mut gate) else {
-            return false;
+            return ScanResult::Failed;
         };
         result.free = sys::fs_space(&disk.mount).map_or(0, |s| s.1);
-        let mut state = self.state();
-        state.scans.insert(name.to_owned(), Arc::new(result));
-        // Forget disks that no longer exist.
-        let State { storage, scans, .. } = &mut *state;
-        scans.retain(|name, _| storage.disks.iter().any(|d| d.name == *name));
-        // Compare folders over time only when every disk's part is up to date. Otherwise a
-        // folder moved from one disk to another would be counted twice, or not at all.
-        let now = now();
-        let current = |d: &Disk| {
-            scans.get(&d.name).is_some_and(|scan| {
-                !self.is_due(scan, now) || scan.free.abs_diff(d.free) < UNCHANGED
-            })
-        };
-        if storage.disks.iter().all(current) {
-            let sizes = library::folder_sizes(scans, GROWTH_FLOOR);
-            state
-                .history
-                .record_folders(now, &sys::utc_offset, sizes, GROWTH_FLOOR);
-        }
-        true
+        result.devices = disk.devices;
+        result.rules = self.scan_rules();
+        self.state().scans.insert(name.to_owned(), Arc::new(result));
+        ScanResult::Done
     }
 
     /// During a scan: report progress, and wait while a parity check or the mover needs the
     /// disks. `false` ends the scan: we are stopping, or the disk went to sleep meanwhile.
     fn wait_for_quiet(&self, name: &str, progress: &scan::Progress, wake: bool) -> bool {
+        let mut waited = false;
         loop {
             if sys::stopping() {
                 return false;
@@ -402,8 +462,10 @@ impl App {
                 }
             }
             if hold == 0 {
-                return true;
+                // It may have gone to sleep during the wait, so look again before reading.
+                return !waited || self.may_read(name, wake).is_some();
             }
+            waited = true;
             std::thread::sleep(Duration::from_secs(1));
         }
     }

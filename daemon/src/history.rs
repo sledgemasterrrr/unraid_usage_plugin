@@ -83,6 +83,8 @@ struct FolderDay {
     start: Time,
     /// A folder that is not listed was smaller than this. It was not necessarily empty.
     floor: u64,
+    /// Identifies what the scan left out. Days with different rules cannot be compared.
+    rules: u32,
     bytes: Vec<(NameId, u64)>,
 }
 
@@ -115,11 +117,18 @@ fn merge_io(into: &mut IoByTarget, o: &IoByTarget) {
 /// The server's UTC offset at a moment. It changes with daylight saving.
 pub type OffsetAt<'a> = &'a dyn Fn(Time) -> i64;
 
-/// The moment local day number `day` begins.
-fn midnight(day: i64, near: i64, offset_at: OffsetAt) -> Time {
-    // The offset at midnight may differ from the one now, so look it up there.
-    let guess = day * DAY - near;
-    day * DAY - offset_at(guess)
+/// The first moment of local day number `day`.
+fn midnight(day: i64, offset_at: OffsetAt) -> Time {
+    // A clock change on this day makes the offsets on both sides differ, and midnight itself
+    // may then happen twice or not at all.
+    let before = day * DAY - offset_at(day * DAY - DAY);
+    let after = day * DAY - offset_at(day * DAY + DAY);
+    let is_midnight = |t: Time| t + offset_at(t) == day * DAY;
+    match (is_midnight(before), is_midnight(after)) {
+        (true, true) => before.min(after),
+        (false, true) => after,
+        _ => before,
+    }
 }
 
 /// Start of the bucket holding `at`. Hours and days follow the server's local clock.
@@ -128,7 +137,7 @@ fn bucket_start(ring: usize, at: Time, offset_at: OffsetAt) -> Time {
     match ring {
         0 => at - at.rem_euclid(FINE),
         1 => at - (at + offset).rem_euclid(HOUR),
-        _ => midnight((at + offset).div_euclid(DAY), offset, offset_at),
+        _ => midnight((at + offset).div_euclid(DAY), offset_at),
     }
 }
 
@@ -144,10 +153,11 @@ impl History {
     /// Give up the oldest tenth of the detail when a snapshot no longer fits its slot.
     pub fn shed(&mut self) {
         for ring in &mut self.rings {
-            let drop = ring.len().div_ceil(10);
+            // Never the last few: a day is worth more than its size.
+            let drop = ring.len() / 10;
             ring.drain(..drop);
         }
-        let drop = self.folders.len().div_ceil(10);
+        let drop = self.folders.len() / 10;
         self.folders.drain(..drop);
         self.forget_unused_names();
     }
@@ -181,7 +191,11 @@ impl History {
             let mut ahead = Bucket::default();
             while ring.back().is_some_and(|b| b.start > start) {
                 if let Some(bucket) = ring.pop_back() {
+                    let latest = ahead.used;
                     ahead.absorb(bucket);
+                    if latest > 0 {
+                        ahead.used = latest;
+                    }
                 }
             }
             if ring.back().is_none_or(|b| b.start < start) {
@@ -212,9 +226,9 @@ impl History {
         let mut deltas = Vec::new();
         for disk in disks {
             let last = self.baseline.get(&disk.name).copied();
-            // ZFS reports a slightly different size every time.
+            // ZFS may report a slightly different size every time. Adding a disk changes it more.
             let slack = if disk.fs_type == "zfs" {
-                disk.size / 20
+                disk.size / 200
             } else {
                 0
             };
@@ -278,6 +292,7 @@ impl History {
         offset_at: OffsetAt,
         mut folders: Vec<(String, u64)>,
         mut floor: u64,
+        rules: u32,
     ) {
         folders.sort_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
         if let Some((_, largest_left_out)) = folders.get(MAX_FOLDERS_PER_DAY) {
@@ -295,6 +310,7 @@ impl History {
         self.folders.push_back(FolderDay {
             start,
             floor,
+            rules,
             bytes,
         });
         while self.folders.len() > KEEP[2] {
@@ -381,7 +397,7 @@ fn day_number(date: &str) -> Option<i64> {
 /// Whole local days from `first` to `last`, both `YYYY-MM-DD` and both included.
 pub fn day_range(first: &str, last: &str, offset_at: OffsetAt) -> Option<Range> {
     let (first, last) = (day_number(first)?, day_number(last)?);
-    let start = |day: i64| midnight(day, offset_at(day * DAY), offset_at);
+    let start = |day: i64| midnight(day, offset_at);
     (first <= last).then(|| Range {
         from: start(first),
         to: start(last + 1),
@@ -409,7 +425,7 @@ pub fn named_range(name: &str, now: Time, offset_at: OffsetAt) -> Option<Range> 
         _ => return None,
     };
     Some(Range {
-        from: midnight(first_day, offset_at(now), offset_at),
+        from: midnight(first_day, offset_at),
         to: now + 1,
     })
 }
@@ -474,16 +490,14 @@ impl History {
     fn ring_for(&self, range: Range) -> usize {
         let long = range.to - range.from;
         let begins = |i: usize| self.rings[i].front().map_or(Time::MAX, |b| b.start);
-        for (i, limit) in [(0, 2 * DAY), (1, 40 * DAY)] {
+        for (i, limit) in [(0, 2 * DAY), (1, 40 * DAY), (2, Time::MAX)] {
             if long <= limit && begins(i) <= range.from.max(self.since) {
                 return i;
             }
         }
-        // None reaches that far: take the one that goes back furthest.
-        let days = begins(2);
-        (0..2)
-            .find(|&i| begins(i) < days && long <= 40 * DAY)
-            .unwrap_or(2)
+        // None does, so take the one whose first point inside the range is the earliest.
+        let first = |&i: &usize| self.within(i, range).next().map_or(Time::MAX, |b| b.start);
+        (0..3).min_by_key(first).unwrap_or(2)
     }
 
     fn within(&self, ring: usize, range: Range) -> impl Iterator<Item = &Bucket> {
@@ -591,7 +605,7 @@ impl History {
             .rfind(|d| d.start < range.from)
             .or_else(|| self.folders.iter().find(|d| d.start < range.to))?;
         let last = self.folders.iter().rfind(|d| d.start < range.to)?;
-        if first.start >= last.start {
+        if first.start >= last.start || first.rules != last.rules {
             return None;
         }
         let old: BTreeMap<_, _> = first.bytes.iter().copied().collect();
@@ -830,6 +844,7 @@ mod tests {
             UTC,
             vec![("media".into(), 10 * GB), ("gone".into(), 3 * GB)],
             GB,
+            0,
         );
         assert!(h.folder_growth(all()).is_none());
         h.record_folders(
@@ -837,6 +852,7 @@ mod tests {
             UTC,
             vec![("media".into(), 14 * GB), ("new".into(), 2 * GB)],
             GB,
+            0,
         );
         let rows = h.folder_growth(all()).unwrap().rows;
         assert_eq!(rows[0], ("media".into(), Some(14 * GB), 4 * GB as i64));
@@ -851,9 +867,9 @@ mod tests {
         let mut folders: Vec<_> = (0..MAX_FOLDERS_PER_DAY)
             .map(|i| (format!("f{i}"), 10 * GB))
             .collect();
-        h.record_folders(T0 - DAY, UTC, folders.clone(), GB);
+        h.record_folders(T0 - DAY, UTC, folders.clone(), GB, 0);
         folders.push(("huge".into(), 500 * GB));
-        h.record_folders(T0, UTC, folders, GB);
+        h.record_folders(T0, UTC, folders, GB, 0);
         let rows = h.folder_growth(all()).unwrap().rows;
         assert_eq!(rows.len(), 1);
         assert_eq!((rows[0].0.as_str(), rows[0].1), ("huge", Some(500 * GB)));
@@ -942,5 +958,81 @@ mod tests {
             assert_eq!(day_number(bad), None, "{bad}");
         }
         assert!(day_range("2026-02-02", "2026-02-01", UTC).is_none());
+    }
+
+    #[test]
+    fn folders_are_not_compared_across_different_exclusions() {
+        let mut h = History::default();
+        h.record_folders(T0 - DAY, UTC, vec![("a".into(), 9 * GB)], GB, 1);
+        h.record_folders(T0, UTC, vec![], GB, 2);
+        assert!(h.folder_growth(all()).is_none());
+    }
+
+    #[test]
+    fn a_rolled_back_clock_keeps_the_latest_space_used() {
+        let mut h = History::default();
+        for i in 0..3 {
+            let used = (100 + i as u64) * GB;
+            h.record_space(T0 + i * FINE, UTC, &[disk("disk1", used)]);
+        }
+        h.record_io(T0, UTC, &io_sample("plex", 1));
+        assert_eq!(h.report(all(), 10).points[0].used, 102 * GB);
+        assert_eq!(h.change(all()).added, 2 * GB);
+    }
+
+    #[test]
+    fn enlarging_a_zfs_pool_removes_nothing() {
+        let mut h = History::default();
+        let mut pool = disk("tank", 100 * GB);
+        pool.fs_type = "zfs".into();
+        h.record_space(T0, UTC, &[pool.clone()]);
+        pool.size += 40 * GB;
+        pool.free += 40 * GB;
+        h.record_space(T0 + FINE, UTC, &[pool.clone()]);
+        pool.free -= 5 * GB;
+        h.record_space(T0 + 2 * FINE, UTC, &[pool]);
+        let grown = Change {
+            added: 5 * GB,
+            removed: 0,
+        };
+        assert_eq!(h.change(all()), grown);
+    }
+
+    #[test]
+    fn whichever_ring_kept_the_most_answers() {
+        let mut h = History::default();
+        for i in 0..12 {
+            h.record_io(T0 + HOUR - 60 + i * FINE, UTC, &io_sample("plex", 1));
+        }
+        h.rings[0].drain(..2);
+        h.rings[1].drain(..1);
+        h.rings[2].clear();
+        for days in [1, 50] {
+            let range = Range {
+                from: T0 + HOUR - days * DAY,
+                to: T0 + DAY,
+            };
+            let report = h.report(range, 100);
+            assert_eq!(report.containers[0].value.pool.write, 11, "{days}");
+        }
+    }
+
+    #[test]
+    fn midnight_that_happens_twice_or_never() {
+        let noon = 20_000 * DAY + DAY / 2;
+        // Clocks go from 01:00 back to 00:00: the day starts at the first midnight.
+        let twice = |t: Time| if t < 20_000 * DAY + HOUR { 0 } else { -HOUR };
+        // Clocks go from 00:00 to 01:00: the day starts at the change.
+        let never = |t: Time| if t < 20_000 * DAY { 0 } else { HOUR };
+        for offset in [&twice as OffsetAt, &never] {
+            assert_eq!(midnight(20_000, offset), 20_000 * DAY);
+            assert_eq!(
+                named_range("today", noon, offset).unwrap().from,
+                20_000 * DAY
+            );
+            assert_eq!(bucket_start(2, noon, offset), 20_000 * DAY);
+        }
+        let day = day_range("2024-10-04", "2024-10-04", &twice).unwrap();
+        assert_eq!((day.from, day.to), (20_000 * DAY, 20_001 * DAY + HOUR));
     }
 }

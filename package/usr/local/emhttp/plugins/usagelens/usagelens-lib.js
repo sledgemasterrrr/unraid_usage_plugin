@@ -32,12 +32,14 @@
   const count = n => Number(n).toLocaleString('en-US');
 
   /* All times are shown on the server's clock. */
-  let offset = 0;
-  const setOffset = o => { offset = o; };
+  let offsets = [[0, 0]];
+  const setOffsets = list => { offsets = list; };
+  /* The offset that was in force at `t`: summer dates keep summer time in winter. */
+  const offsetAt = t => (offsets.findLast(o => o[0] <= t) || offsets[0])[1];
   const pad = n => String(n).padStart(2, '0');
   const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
   function when(t, style) {
-    const d = new Date((t + offset) * 1000);
+    const d = new Date((t + offsetAt(t)) * 1000);
     const day = d.getUTCDate() + ' ' + MONTHS[d.getUTCMonth()];
     const time = pad(d.getUTCHours()) + ':' + pad(d.getUTCMinutes());
     if (style === 'time') return time;
@@ -73,5 +75,5 @@
     root.classList.toggle('ul-dark', light);
   }
 
-  window.UsageLens = { h, s, bytes, signed, count, when, ago, api, setOffset, matchTheme };
+  window.UsageLens = { h, s, bytes, signed, count, when, ago, api, setOffsets, offsetAt, matchTheme };
 })();

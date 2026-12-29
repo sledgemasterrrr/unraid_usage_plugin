@@ -176,6 +176,7 @@ fn status(app: &App) -> Value {
         "version": option_env!("USAGELENS_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
         "now": now,
         "offset": sys::utc_offset(now),
+        "offsets": sys::offset_changes(now - 6 * 366 * 86_400, now + 86_400, &sys::utc_offset),
         "started": app.started,
         "since": state.history.since,
         // The daemon exits if the kernel lock cannot be proven, so answering at all means locked.
