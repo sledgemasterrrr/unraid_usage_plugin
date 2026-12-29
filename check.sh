@@ -47,6 +47,8 @@ php_pages() {
   set -e
   find package -name '*.php' -print0 | xargs -0 -n1 php -l
   for f in "$web"/*.page; do sed '1,/^---$/d' "$f" | php -l; done
+  mkdir "$out/pages"
+  php tests/pages.php "$web" "$out/pages"
 }
 forbidden() {
   # File names are untrusted: script injection in the Unraid web page would run as root.

@@ -319,8 +319,8 @@
         "CI is green on the commit"
       ],
       "priority": 19,
-      "passes": false,
-      "notes": ""
+      "passes": true,
+      "notes": "Checked on commit fef111e, CI included. With Docker frozen while 79 containers were being measured, the daemon ended after 96 s, noted why, refused to start, and had its unsaved history afterwards. The service script stays off after start, restart, Apply with No and Apply from an older page, and starts after Yes. Our own hang, a busy server and a starting or restarted Docker are covered by unit tests only. Page, tile and settings were seen in a light and a dark theme with test data; the settings page itself was only run with stand-ins for Unraid (tests/pages.php). Codex: RELEASE after four rounds. Not checked: a real server (US-011)."
     }
   ]
 }
