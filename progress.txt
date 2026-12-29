@@ -89,3 +89,32 @@ Started: 2026-12-28
   - A release is a tag like 2026.12.28 on main. CI then tests, builds and publishes. Nothing else is needed.
   - Next: US-011, a run on a real server. Only a person can do that.
 ---
+## 2026-12-29 - US-011 (first run on a real server), US-018
+- First run on a real server (Unraid 7.3.2, btrfs docker.img, 79 containers): the lock held and it stopped cleanly, but the web interface hung for minutes.
+- Cause: right at the start we asked Docker for the size of all containers, twice. With btrfs and ZFS, Docker compares every file of a container with its image for that.
+- Now: containers and volumes are measured only on request, one at a time with rests, and it can be stopped. Image sizes only where Docker already knows them.
+- Codex reviewed the first version (HOLD): containerd counts containers for image sizes, overlay2 is not always quick, a stop could be lost, the new CI test could pass with a broken Docker.
+- Traffic measuring no longer looks at files in user shares, only at how they were opened.
+- Files changed: docker.rs, app.rs, api.rs, usagelens.js, tests/large-docker.sh, ci.yml, docs
+- **Learnings for future iterations:**
+  - "Read-only" does not mean harmless. Ask what a request makes *others* do, and test with a server of realistic size.
+  - A failed command inside $(...) in a test helper can look like a very fast answer. Make every probe prove that it worked.
+  - During an update, an old page meets a new service and the other way round. Requests that start something need a parameter the old side does not send.
+  - Rests and limits must also apply after a failure: a failed comparison is as much work as a good one.
+  - Docker ignores parameters it does not know. Put the API version in the path when a parameter keeps a request cheap.
+---
+## 2026-12-29 - US-018 (third review round)
+- Codex: HOLD for one item. On request we still asked containerd for image sizes, which can look through every container in one go. Now it is never asked; the page says "not measured".
+- Also: Stop stays on the page while the service does not answer, and "measured" needs at least one real size.
+- Not changed: connecting to Docker has no deadline (new story US-019). A page left open from 2026.12.28 can show an error until it is reloaded.
+- Files changed: docker.rs, app.rs, usagelens.js, large-docker.sh, ARCHITECTURE.md
+- **Learnings for future iterations:**
+  - "One at a time" holds only if no other request does the same work in bulk. Check every request of a job, not just the main one.
+---
+## 2026-12-29 - US-018 (fourth review round)
+- Codex: the containerd blocker is fixed. HOLD only because CI failed: the two cargo runs in check.sh raced to create `target` on a fresh machine. Not reproduced on macOS (0 of 150); the folders now exist before both start.
+- Page: a start whose next answer gets lost still shows Stop, and a late old answer no longer replaces a newer one. Seen in a light and a dark theme.
+- Files changed: check.sh, usagelens.js
+- **Learnings for future iterations:**
+  - Test pages with answers that fail and answers that arrive in the wrong order, not only with good ones.
+---

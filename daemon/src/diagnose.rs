@@ -432,7 +432,7 @@ fn sum(values: impl Iterator<Item = u64>) -> u64 {
 fn df(f: &mut Finding) {
     f.commands.push(command(
         "docker system df -v",
-        "Show Docker's detailed space report.",
+        "Show Docker's detailed space report. With many containers on btrfs or ZFS this can slow the server down for minutes.",
         Risk::ReadOnly,
     ));
 }
@@ -467,20 +467,33 @@ fn fullness(facts: &Facts, out: &mut Vec<Finding>) {
     ));
     if let Some(u) = facts.usage {
         f.evidence.push(format!(
-            "Images {}, volumes {}, build cache {}. Some space may be shared.",
-            size(u.layers_bytes),
-            size(sum(u.volumes.iter().map(|v| v.bytes))),
-            size(u.build_cache_bytes)
+            "Images {}, volumes {}. Some space may be shared.",
+            u.layers_bytes.map_or("not measured".into(), size),
+            u.volumes
+                .as_ref()
+                .map_or("not measured".into(), |v| size(sum(v
+                    .iter()
+                    .map(|v| v.bytes))))
         ));
     }
     let layers = sum(facts.containers.iter().filter_map(|c| c.layer_bytes));
     let logs = sum(facts.log_bytes.values().copied());
     f.evidence.push(format!(
-        "Known writable layers {}, known logs {}.",
+        "Writable layers {} ({} of {} containers measured), logs {}.",
         size(layers),
-        size(logs)
+        facts
+            .containers
+            .iter()
+            .filter(|c| c.layer_bytes.is_some())
+            .count(),
+        facts.containers.len(),
+        if facts.log_bytes.is_empty() {
+            "not measured".into()
+        } else {
+            size(logs)
+        }
     ));
-    f.fix = vec!["Open Docker > Container Size. Check the largest writable layers and logs, then correct their path mappings or enable log rotation.".into(),
+    f.fix = vec!["On this page, press Measure containers. Check the largest writable layers and logs, then correct their path mappings or enable log rotation.".into(),
         "If space is still tight, back up app data. In Settings > Docker, disable Docker and Apply, increase the Docker vDisk size if the host has space, then enable Docker and Apply.".into()];
     df(&mut f);
     out.push(f);
@@ -515,7 +528,12 @@ fn unused(usage: &DockerUsage, out: &mut Vec<Finding>) {
         ));
         out.push(f);
     }
-    let volumes: Vec<_> = usage.volumes.iter().filter(|v| v.containers == 0).collect();
+    let volumes: Vec<_> = usage
+        .volumes
+        .iter()
+        .flatten()
+        .filter(|v| v.containers == 0)
+        .collect();
     if !volumes.is_empty() {
         let bytes = sum(volumes.iter().map(|v| v.bytes));
         let mut f = finding(
@@ -539,16 +557,6 @@ fn unused(usage: &DockerUsage, out: &mut Vec<Finding>) {
         );
         f.fix = vec!["In Apps > Previous Apps, check which apps you plan to restore. Back up the volumes before changing any mappings.".into(),
             "In Docker > the restored app > Edit, review its paths against the original template before starting it.".into()];
-        df(&mut f);
-        out.push(f);
-    }
-    if usage.build_cache_bytes > 0 {
-        let mut f = finding("build-cache", Severity::Info, None, usage.build_cache_bytes, "Space used for image builds",
-            "Docker saves work from previous builds to speed up later ones. Some of this storage may still be in use.");
-        f.evidence
-            .push(format!("{} of build cache.", size(usage.build_cache_bytes)));
-        f.fix = vec!["Open the Unraid Terminal and review the build cache section of the report. Check which builds still run on this server.".into(),
-            "If builds are filling the image, schedule them on another machine or review capacity in Settings > Docker.".into()];
         df(&mut f);
         out.push(f);
     }
@@ -902,11 +910,10 @@ mod tests {
             bytes: 40,
             ..ImageUse::default()
         });
-        data.usage.volumes.push(VolumeUse {
+        data.usage.volumes.get_or_insert_default().push(VolumeUse {
             bytes: 30,
             ..VolumeUse::default()
         });
-        data.usage.build_cache_bytes = 20;
         let mut facts = data.facts();
         facts.docker_fs = Some((10 * GB, GB - 1));
         let result = diagnose(&facts);
@@ -918,8 +925,7 @@ mod tests {
                 "layer-writer",
                 "logs-large",
                 "unused-images",
-                "unused-volumes",
-                "build-cache"
+                "unused-volumes"
             ]
         );
         for f in &result {

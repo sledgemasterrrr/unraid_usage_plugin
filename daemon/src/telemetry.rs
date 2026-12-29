@@ -7,7 +7,7 @@ use crate::model::{
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 type Counters = HashMap<String, Io>;
 
@@ -379,6 +379,9 @@ fn disk_deltas(storage: &Storage, now: &Counters, old: &Counters) -> Vec<DiskIo>
 
 const PID_LIMIT: usize = 128;
 const FD_LIMIT: usize = 512;
+/// Open flags as `fdinfo` shows them on x86-64.
+const O_PATH: u32 = 0o10_000_000;
+const O_DIRECTORY: u32 = 0o200_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Process {
@@ -486,14 +489,14 @@ struct Evidence {
     write: bool,
 }
 
-fn shfs_mounts(info: &str) -> HashSet<&str> {
+fn shfs_mounts(info: &str) -> HashSet<String> {
     info.lines()
         .filter_map(|line| {
             let (prefix, fs) = line.split_once(" - ")?;
             if fs.split_ascii_whitespace().next()? != "fuse.shfs" {
                 return None;
             }
-            prefix.split_ascii_whitespace().next()
+            Some(prefix.split_ascii_whitespace().next()?.to_owned())
         })
         .collect()
 }
@@ -512,13 +515,17 @@ fn fd_info(path: &Path) -> Option<String> {
 fn evidence(proc: &Path, live: &Processes) -> Evidence {
     let mut budget = FD_LIMIT;
     let mut found = Evidence::default();
+    // Processes of one container nearly always see the same mounts.
+    let mut known: HashMap<PathBuf, HashSet<String>> = HashMap::new();
     for id in live.keys() {
         if budget == 0 || found.write {
             break;
         }
         let path = proc.join(id.pid.to_string());
-        let info = text(path.join("mountinfo"));
-        let mounts = shfs_mounts(&info);
+        let space = fs::read_link(path.join("ns/mnt")).unwrap_or_else(|_| path.clone());
+        let mounts = known
+            .entry(space)
+            .or_insert_with(|| shfs_mounts(&text(path.join("mountinfo"))));
         if mounts.is_empty() {
             continue;
         }
@@ -536,10 +543,10 @@ fn evidence(proc: &Path, live: &Processes) -> Evidence {
                 continue;
             };
             // O_PATH descriptors cannot read data. Match the bind mount in the
-            // process namespace, since readlink may only show a container path.
-            if flags & 0o10000000 != 0
+            // process namespace, since readlink may only show a container path. Do not look at
+            // the file itself: that would ask Unraid's share service, and may wake a disk.
+            if flags & (O_PATH | O_DIRECTORY) != 0
                 || !field(&info, "mnt_id").is_some_and(|id| mounts.contains(id))
-                || !file.path().is_file()
             {
                 continue;
             }

@@ -13,7 +13,7 @@ use std::time::Duration;
 
 const SOCKET: &str = "/var/run/docker.sock";
 const MAX_REPLY: u64 = 16 << 20;
-/// `system/df` can take minutes on a large docker.img.
+/// Measuring one large container can take minutes with btrfs or ZFS.
 const TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Body of the broker process. Returns when the daemon goes away.
@@ -62,7 +62,7 @@ fn ask_docker(query: &Query) -> io::Result<Vec<u8>> {
     let mut reply = Vec::new();
     socket.take(MAX_REPLY + 1).read_to_end(&mut reply)?;
     if reply.len() as u64 > MAX_REPLY {
-        return Err(io::Error::other("reply from Docker is too large"));
+        return Err(io::Error::other(docker::TOO_LARGE));
     }
     Ok(reply)
 }

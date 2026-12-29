@@ -142,13 +142,22 @@ pub fn handle(app: &App, request: &str) -> Result<Value, String> {
             Ok(json!(library::list(&scans, p.text("path").unwrap_or(""))))
         }
         ("GET", "/files") => Ok(files(app, &p)),
-        ("GET", "/docker") => Ok(json!(app.state().docker)),
+        ("GET", "/docker") => {
+            let mut out = json!(app.state().docker);
+            out["job"] = app.docker_job().into();
+            Ok(out)
+        }
         ("POST", "/scan") => {
             app.request_scan(p.text("wake") == Some("1"));
             Ok(json!({ "ok": true }))
         }
         ("POST", "/docker") => {
-            app.request_docker_refresh();
+            // A page from before an update sends neither, and has not warned anybody.
+            match (p.text("start"), p.text("stop")) {
+                (Some("1"), None) => app.request_docker(false),
+                (None, Some("1")) => app.request_docker(true),
+                _ => return Err("Usage Lens was updated. Please reload this page.".into()),
+            }
             Ok(json!({ "ok": true }))
         }
         _ => Err("unknown request".into()),
