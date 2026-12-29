@@ -1,6 +1,8 @@
 //! The complete list of things we can ask Docker, and parsers for the answers.
 
-use crate::model::{Container, ContainerId, DockerUsage, LayerEntry};
+use crate::model::{Container, ContainerId, DockerUsage, ImageUse, LayerEntry, Mount, VolumeUse};
+use serde_json::Value;
+use std::collections::BTreeMap;
 
 /// Every request the program is able to make. All are GET.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,47 +21,453 @@ pub const WIRE_LEN: usize = 65;
 impl Query {
     /// Fixed-size message sent to the broker: opcode, then 64 id bytes (zeros if unused).
     pub fn encode(&self) -> [u8; WIRE_LEN] {
-        [0; WIRE_LEN]
+        let mut wire = [0; WIRE_LEN];
+        wire[0] = match self {
+            Self::Containers => 1,
+            Self::ContainersWithSize => 2,
+            Self::DiskUsage => 3,
+            Self::Changes(_) => 4,
+            Self::Inspect(_) => 5,
+        };
+        if let Self::Changes(id) | Self::Inspect(id) = self {
+            wire[1..].copy_from_slice(id.as_str().as_bytes());
+        }
+        wire
     }
-    /// Strict inverse of `encode`; anything else is `None`.
-    pub fn decode(_wire: &[u8; WIRE_LEN]) -> Option<Self> {
-        None
+
+    /// Strict inverse of encode; anything else is None.
+    pub fn decode(wire: &[u8; WIRE_LEN]) -> Option<Self> {
+        let id = || ContainerId::parse(std::str::from_utf8(&wire[1..]).ok()?);
+        Some(match wire[0] {
+            4 => Self::Changes(id()?),
+            5 => Self::Inspect(id()?),
+            _ if wire[1..].iter().any(|&b| b != 0) => return None,
+            1 => Self::Containers,
+            2 => Self::ContainersWithSize,
+            3 => Self::DiskUsage,
+            _ => return None,
+        })
     }
-    /// The exact HTTP/1.0 request bytes.
+
     pub fn http_request(&self) -> String {
-        String::new()
+        let path = match self {
+            Self::Containers => "/containers/json?all=1".into(),
+            Self::ContainersWithSize => "/containers/json?all=1&size=1".into(),
+            Self::DiskUsage => "/system/df".into(),
+            Self::Changes(id) => format!("/containers/{}/changes", id.as_str()),
+            Self::Inspect(id) => format!("/containers/{}/json", id.as_str()),
+        };
+        format!("GET {path} HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n")
     }
 }
 
-/// Split status line and headers from the body (HTTP/1.0, `Connection: close`; also accept
-/// chunked bodies). Non-200 is an error carrying Docker's message.
-pub fn parse_response(_raw: &[u8]) -> Result<Vec<u8>, String> {
-    Err("not implemented".into())
+fn unchunk(mut data: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let end = data.windows(2).position(|w| w == b"\r\n")?;
+        let line = std::str::from_utf8(&data[..end]).ok()?;
+        let size = usize::from_str_radix(line.split(';').next()?.trim(), 16).ok()?;
+        data = &data[end + 2..];
+        if size == 0 {
+            let complete = data == b"\r\n" || data.ends_with(b"\r\n\r\n");
+            return complete.then_some(out);
+        }
+        out.extend_from_slice(data.get(..size)?);
+        data = data.get(size..)?.strip_prefix(b"\r\n")?;
+    }
 }
 
-pub fn parse_containers(_body: &[u8]) -> Result<Vec<Container>, String> {
-    Err("not implemented".into())
+/// Split status line and headers from the body. Non-200 is an error carrying Docker's message.
+pub fn parse_response(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or("missing HTTP headers")?;
+    let mut lines = std::str::from_utf8(&raw[..end])
+        .map_err(|_| "invalid HTTP headers")?
+        .lines();
+    let mut status = lines.next().unwrap_or_default().split_ascii_whitespace();
+    if !matches!(status.next(), Some("HTTP/1.0" | "HTTP/1.1")) {
+        return Err("invalid HTTP version".into());
+    }
+    let code = status
+        .next()
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or("invalid HTTP status")?;
+    let mut chunked = false;
+    let mut length = None;
+    for line in lines {
+        let (key, value) = line.split_once(':').ok_or("invalid HTTP header")?;
+        if key.eq_ignore_ascii_case("transfer-encoding") {
+            if !value.trim().eq_ignore_ascii_case("chunked") {
+                return Err("unsupported transfer encoding".into());
+            }
+            chunked = true;
+        } else if key.eq_ignore_ascii_case("content-length") {
+            if length.is_some() {
+                return Err("duplicate body length".into());
+            }
+            length = Some(
+                value
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| "invalid body length")?,
+            );
+        }
+    }
+    let body = &raw[end + 4..];
+    let body = if chunked {
+        if length.is_some() {
+            return Err("ambiguous Docker response length".into());
+        }
+        unchunk(body).ok_or("invalid chunked body")?
+    } else {
+        if length.is_some_and(|n| n != body.len()) {
+            return Err("incorrect Docker response length".into());
+        }
+        body.to_vec()
+    };
+    if code != 200 {
+        let msg = json(&body)
+            .ok()
+            .and_then(|v| v["message"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| String::from_utf8_lossy(&body).into_owned());
+        return Err(format!("Docker HTTP {code}: {msg}"));
+    }
+    Ok(body)
 }
 
-pub fn parse_usage(_body: &[u8]) -> Result<DockerUsage, String> {
-    Err("not implemented".into())
+fn json(body: &[u8]) -> Result<Value, String> {
+    serde_json::from_slice(body).map_err(|e| e.to_string())
+}
+
+fn array(v: &Value) -> &[Value] {
+    v.as_array().map_or(&[], Vec::as_slice)
+}
+
+fn list(v: &Value) -> Result<&[Value], String> {
+    if v.is_null() || v.is_array() {
+        Ok(array(v))
+    } else {
+        Err("expected a Docker list".into())
+    }
+}
+
+fn string(v: &Value) -> String {
+    v.as_str().unwrap_or_default().into()
+}
+
+pub fn parse_containers(body: &[u8]) -> Result<Vec<Container>, String> {
+    Ok(list(&json(body)?)?
+        .iter()
+        .filter_map(|v| {
+            let id = ContainerId::parse(v["Id"].as_str()?)?;
+            let name = array(&v["Names"])
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim_start_matches('/'))
+                .find(|s| !s.is_empty())
+                .unwrap_or(&id.as_str()[..12])
+                .to_owned();
+            let mounts = array(&v["Mounts"])
+                .iter()
+                .filter_map(|m| {
+                    Some(Mount {
+                        kind: string(&m["Type"]),
+                        source: string(&m["Source"]),
+                        target: m["Destination"].as_str()?.to_owned(),
+                        writable: m["RW"].as_bool().unwrap_or(false),
+                    })
+                })
+                .collect();
+            Some(Container {
+                id,
+                name,
+                mounts,
+                image: string(&v["Image"]),
+                image_id: string(&v["ImageID"]),
+                running: v["State"] == "running",
+                status: string(&v["Status"]),
+                layer_bytes: v["SizeRw"].as_u64(),
+            })
+        })
+        .collect())
+}
+
+fn items<'a>(root: &'a Value, modern: &str, legacy: &str) -> &'a [Value] {
+    let group = &root[modern];
+    if group.is_object() {
+        array(&group["Items"])
+    } else {
+        array(&root[legacy])
+    }
+}
+
+pub fn parse_usage(body: &[u8]) -> Result<DockerUsage, String> {
+    let v = json(body)?;
+    if !v.is_object() {
+        return Err("expected Docker disk usage".into());
+    }
+    let layers_bytes = v["ImageUsage"]["TotalSize"]
+        .as_u64()
+        .or_else(|| v["LayersSize"].as_u64())
+        .unwrap_or_default();
+    // Negative or absent reference counts mean unknown. Never present them as unused.
+    let images = items(&v, "ImageUsage", "Images")
+        .iter()
+        .filter_map(|image| {
+            let id = image["Id"].as_str()?.to_owned();
+            let tag = array(&image["RepoTags"])
+                .iter()
+                .find_map(Value::as_str)
+                .unwrap_or(&id)
+                .to_owned();
+            Some(ImageUse {
+                id,
+                tag,
+                bytes: image["Size"].as_u64().unwrap_or_default(),
+                shared_bytes: image["SharedSize"].as_u64().unwrap_or_default(),
+                containers: image["Containers"].as_u64()?,
+            })
+        })
+        .collect();
+    let volumes = items(&v, "VolumeUsage", "Volumes")
+        .iter()
+        .filter_map(|volume| {
+            let usage = &volume["UsageData"];
+            Some(VolumeUse {
+                name: volume["Name"].as_str()?.to_owned(),
+                bytes: usage["Size"].as_u64().unwrap_or_default(),
+                containers: usage["RefCount"].as_u64()?,
+            })
+        })
+        .collect();
+    let build_cache_bytes = v["BuildCacheUsage"]["TotalSize"]
+        .as_u64()
+        .unwrap_or_else(|| {
+            items(&v, "BuildCacheUsage", "BuildCache")
+                .iter()
+                .filter_map(|item| item["Size"].as_u64())
+                .fold(0, u64::saturating_add)
+        });
+    Ok(DockerUsage {
+        layers_bytes,
+        images,
+        volumes,
+        build_cache_bytes,
+    })
 }
 
 /// Main pid of a running container.
-pub fn parse_pid(_body: &[u8]) -> Result<Option<u32>, String> {
-    Err("not implemented".into())
+pub fn parse_pid(body: &[u8]) -> Result<Option<u32>, String> {
+    let v = json(body)?;
+    let state = &v["State"];
+    if state["Running"] == false {
+        return Ok(None);
+    }
+    Ok(state["Pid"]
+        .as_u64()
+        .and_then(|p| u32::try_from(p).ok())
+        .filter(|&p| p > 0))
+}
+
+fn safe_path(path: &str) -> bool {
+    path.strip_prefix('/').is_some_and(|p| {
+        p.split('/')
+            .all(|part| !matches!(part, "" | "." | "..") && !part.contains('\0'))
+    })
 }
 
 /// Paths added or modified in the layer.
-pub fn parse_changes(_body: &[u8]) -> Result<Vec<String>, String> {
-    Err("not implemented".into())
+pub fn parse_changes(body: &[u8]) -> Result<Vec<String>, String> {
+    Ok(list(&json(body)?)?
+        .iter()
+        .filter(|v| matches!(v["Kind"].as_u64(), Some(0 | 1)))
+        .filter_map(|v| v["Path"].as_str())
+        .filter(|p| safe_path(p))
+        .map(str::to_owned)
+        .collect())
 }
 
-/// Group changed paths into the largest folders. `size_of` returns allocated bytes of a regular
-/// file, or `None` for folders and unreadable paths.
+/// Group changed paths into the largest folders. A missing size may be a directory or a stopped container.
 pub fn summarize_layer(
-    _paths: &[String],
-    _size_of: &mut dyn FnMut(&str) -> Option<u64>,
+    paths: &[String],
+    size_of: &mut dyn FnMut(&str) -> Option<u64>,
 ) -> Vec<LayerEntry> {
-    Vec::new()
+    let mut paths: Vec<_> = paths
+        .iter()
+        .map(String::as_str)
+        .filter(|p| safe_path(p))
+        .collect();
+    paths.sort_unstable();
+    paths.dedup();
+    // Docker reports modified ancestors too, even when only a descendant changed.
+    let mut groups = BTreeMap::new();
+    for &path in &paths {
+        let prefix = format!("{path}/");
+        let first = paths.partition_point(|p| *p < prefix.as_str());
+        if paths
+            .get(first)
+            .is_some_and(|child| child.starts_with(&prefix))
+        {
+            continue;
+        }
+        let folder = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let group = if folder.is_empty() {
+            path
+        } else {
+            &folder[..folder
+                .match_indices('/')
+                .nth(2)
+                .map_or(folder.len(), |(i, _)| i)]
+        };
+        let entry = groups.entry(group).or_insert_with(|| LayerEntry {
+            path: group.into(),
+            ..LayerEntry::default()
+        });
+        entry.files += 1;
+        if let Some(n) = size_of(path) {
+            entry.bytes = Some(entry.bytes.unwrap_or_default().saturating_add(n));
+        }
+    }
+    let mut result: Vec<_> = groups.into_values().collect();
+    result.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(b.files.cmp(&a.files)));
+    result.truncate(25);
+    result
+}
+
+#[cfg(test)]
+pub(crate) fn seeded_bytes(mut seed: u32) -> impl Iterator<Item = u8> {
+    std::iter::repeat_with(move || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 24) as u8
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn wire_is_closed_and_strict() {
+        let id = ContainerId::parse(&"a".repeat(64)).unwrap();
+        for q in [
+            Query::Containers,
+            Query::ContainersWithSize,
+            Query::DiskUsage,
+            Query::Changes(id.clone()),
+            Query::Inspect(id),
+        ] {
+            let mut w = q.encode();
+            assert_eq!(Query::decode(&w), Some(q.clone()));
+            let request = q.http_request();
+            assert!(request.starts_with("GET /"));
+            assert!(request.ends_with(" HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
+            w[64] = b'\n';
+            assert_eq!(Query::decode(&w), None);
+        }
+        assert_eq!(Query::decode(&[0; 65]), None);
+    }
+
+    #[test]
+    fn decode_http() {
+        assert_eq!(
+            parse_response(b"HTTP/1.0 200 OK\r\nContent-Length: 3\r\n\r\nabc").unwrap(),
+            b"abc"
+        );
+        assert_eq!(parse_response(b"HTTP/1.1 200 OK\r\ntRansfer-Encoding: Chunked\r\n\r\n2;ext\r\nab\r\n1\r\nc\r\n0\r\n\r\n").unwrap(),b"abc");
+        assert!(
+            parse_response(b"HTTP/1.0 404 Not Found\r\n\r\n{\"message\":\"gone\"}")
+                .unwrap_err()
+                .contains("gone")
+        );
+        for bad in [
+            b"".as_slice(),
+            b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nx",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n",
+        ] {
+            assert!(parse_response(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn containers_and_state() {
+        let body = json!([{"Id":"1".repeat(64),"State":"running","Names":null},
+            {"Id":"2".repeat(64),"Names":["/test"],"SizeRw":0,"Mounts":[{"Destination":"/data","RW":true}]},{"Id":"bad"}]);
+        let c = parse_containers(body.to_string().as_bytes()).unwrap();
+        assert_eq!(c.len(), 2);
+        assert!(c[0].running && c[0].mounts.is_empty());
+        assert_eq!(c[0].name, "111111111111");
+        assert_eq!(c[0].layer_bytes, None);
+        assert_eq!(c[1].name, "test");
+        assert_eq!(c[1].layer_bytes, Some(0));
+        assert!(c[1].mounts[0].writable);
+        assert!(parse_containers(b"null").unwrap().is_empty());
+        assert_eq!(parse_pid(br#"{"State":{"Pid":234}}"#), Ok(Some(234)));
+        assert_eq!(
+            parse_pid(br#"{"State":{"Pid":234,"Running":false}}"#),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn usage_schemas_and_unknown_refcounts() {
+        let images = json!([{"Id":"i","RepoTags":null,"Size":42,"SharedSize":1,"Containers":0},{"Id":"unknown","Containers":-1}]);
+        let volumes = json!([{"Name":"v","UsageData":{"Size":30,"RefCount":1}},{"Name":"missing"}]);
+        let old = json!({"LayersSize":42,"Images":images,"Volumes":volumes,"BuildCache":[{"Size":2},{"Size":5}]});
+        let new = json!({"ImageUsage":{"TotalSize":42,"Items":images},"VolumeUsage":{"Items":volumes},"BuildCacheUsage":{"TotalSize":7,"Items":null}});
+        let d = parse_usage(old.to_string().as_bytes()).unwrap();
+        assert_eq!(d, parse_usage(new.to_string().as_bytes()).unwrap());
+        assert_eq!(d.layers_bytes, 42);
+        assert_eq!(d.build_cache_bytes, 7);
+        assert_eq!(d.images.len(), 1);
+        assert_eq!(d.volumes.len(), 1);
+        assert_eq!(d.volumes[0].containers, 1);
+    }
+
+    #[test]
+    fn layer_leaves_only() {
+        let mut changes=parse_changes(br#"[{"Path":"/config","Kind":0},{"Path":"/config/transcodes","Kind":0},{"Path":"/config/transcodes/x","Kind":1},{"Path":"/../escape","Kind":1},{"Path":"/gone","Kind":2}]"#).unwrap();
+        assert_eq!(changes.len(), 3);
+        changes.push("/config/transcodes/x".into());
+        changes.push("/config/transcodes/y".into());
+        let result = summarize_layer(&changes, &mut |_| Some(10));
+        assert_eq!(
+            result,
+            [LayerEntry {
+                path: "/config/transcodes".into(),
+                files: 2,
+                bytes: Some(20)
+            }]
+        );
+        changes.extend((0..30).map(|i| format!("/folder{i}/a")));
+        let stopped = summarize_layer(&changes, &mut |_| None);
+        assert_eq!(stopped.len(), 25);
+        assert_eq!(stopped[0].bytes, None);
+    }
+
+    #[test]
+    fn seeded_wire_roundtrip_and_mutations() {
+        let mut rng = seeded_bytes(35);
+        for _ in 0..512 {
+            let id: String = rng
+                .by_ref()
+                .take(64)
+                .map(|b| char::from(b"0123456789abcdef"[usize::from(b % 16)]))
+                .collect();
+            let id = ContainerId::parse(&id).unwrap();
+            for query in [Query::Changes(id.clone()), Query::Inspect(id)] {
+                let mut wire = query.encode();
+                assert_eq!(Query::decode(&wire), Some(query));
+                let i = usize::from(rng.next().unwrap()) % WIRE_LEN;
+                wire[i] = rng.next().unwrap();
+                if let Some(decoded) = Query::decode(&wire) {
+                    assert_eq!(decoded.encode(), wire);
+                } else {
+                    assert!(i == 0 || !matches!(wire[i],b'0'..=b'9'|b'a'..=b'f'));
+                }
+            }
+        }
+    }
 }

@@ -37,13 +37,18 @@ impl Store {
             }
             Ok::<_, io::Error>(file)
         };
-        Ok(Self { slots: [open("history-a.bin")?, open("history-b.bin")?], newest: None })
+        Ok(Self {
+            slots: [open("history-a.bin")?, open("history-b.bin")?],
+            newest: None,
+        })
     }
 
     /// The newest intact payload, if any.
     pub fn load(&mut self) -> Option<Vec<u8>> {
         let mut found: Vec<(u64, usize, Vec<u8>)> = (0..2)
-            .filter_map(|i| read_slot(&self.slots[i]).map(|(generation, data)| (generation, i, data)))
+            .filter_map(|i| {
+                read_slot(&self.slots[i]).map(|(generation, data)| (generation, i, data))
+            })
             .collect();
         found.sort_by_key(|(generation, ..)| std::cmp::Reverse(*generation));
         let (generation, slot, packed) = found.into_iter().next()?;
@@ -141,12 +146,19 @@ mod tests {
         store.save(b"good").unwrap();
         store.save(b"newer").unwrap(); // slot b
         for cut in [0, 9, 17, 21, 25] {
-            let file = std::fs::OpenOptions::new().write(true).open(dir.join("history-b.bin")).unwrap();
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(dir.join("history-b.bin"))
+                .unwrap();
             let mut byte = [0];
             let slot = File::open(dir.join("history-b.bin")).unwrap();
             slot.read_exact_at(&mut byte, cut).unwrap();
             file.write_all_at(&[byte[0] ^ 0xFF], cut).unwrap();
-            assert_eq!(Store::open(&dir).unwrap().load().unwrap(), b"good", "cut at {cut}");
+            assert_eq!(
+                Store::open(&dir).unwrap().load().unwrap(),
+                b"good",
+                "cut at {cut}"
+            );
             file.write_all_at(&byte, cut).unwrap();
         }
         assert_eq!(Store::open(&dir).unwrap().load().unwrap(), b"newer");
@@ -160,7 +172,9 @@ mod tests {
         let mut seed = 1u64;
         let noise: Vec<u8> = (0..SLOT_BYTES + 1000)
             .map(|_| {
-                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 (seed >> 56) as u8
             })
             .collect();

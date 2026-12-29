@@ -74,7 +74,9 @@ pub struct App {
 }
 
 pub fn now() -> Time {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as Time)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as Time)
 }
 
 /// Sleep in short steps so a stop request is noticed within a second.
@@ -93,7 +95,10 @@ impl App {
             config,
             roots,
             started: now(),
-            state: Mutex::new(State { history, ..State::default() }),
+            state: Mutex::new(State {
+                history,
+                ..State::default()
+            }),
             hold: AtomicU8::new(0),
             scan_request: AtomicU8::new(0),
             docker_request: AtomicBool::new(false),
@@ -150,7 +155,11 @@ impl App {
                 return;
             }
         };
-        let hold = if storage.parity_busy { 1 } else { u8::from(storage.mover_running) * 2 };
+        let hold = if storage.parity_busy {
+            1
+        } else {
+            u8::from(storage.mover_running) * 2
+        };
         self.hold.store(hold, Relaxed);
         let containers = self.state().docker.containers.clone();
         let io = telemetry.sample(now, &containers, &storage);
@@ -168,7 +177,9 @@ impl App {
         for disk in &mut disks {
             // Nothing can change on a sleeping disk, so do not even ask.
             let cached = known.get(&disk.name).copied().filter(|_| disk.asleep);
-            let Some((size, free)) = cached.or_else(|| sys::fs_space(&disk.mount)) else { continue };
+            let Some((size, free)) = cached.or_else(|| sys::fs_space(&disk.mount)) else {
+                continue;
+            };
             known.insert(disk.name.clone(), (size, free));
             disk.free = free;
             // For ZFS statfs reports only the top dataset's size; Unraid knows the pool's.
@@ -177,7 +188,9 @@ impl App {
             }
         }
         disks.retain(|d| known.contains_key(&d.name));
-        self.state().history.record_space(now, sys::utc_offset(now), &disks);
+        self.state()
+            .history
+            .record_space(now, sys::utc_offset(now), &disks);
     }
 
     fn save(&self, store: &mut Store) {
@@ -205,7 +218,11 @@ impl App {
         sys::lowest_priority();
         // Right after boot everything is starting up: stay out of the way.
         let uptime = std::fs::read_to_string(self.roots.proc.join("uptime")).unwrap_or_default();
-        let uptime: f64 = uptime.split(' ').next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+        let uptime: f64 = uptime
+            .split(' ')
+            .next()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0.0);
         let start = now() + if uptime < 1800.0 { 600 } else { 10 };
         let mut tried: HashMap<String, Time> = HashMap::new();
         while !sys::stopping() {
@@ -232,16 +249,22 @@ impl App {
             let time = tried.get(&disk.name).map_or(Some(0), |last| {
                 self.config.next_scan(*last, sys::utc_offset(now))
             });
-            let first_by_hand = self.config.schedule == crate::config::Schedule::Manual && request == 0;
+            let first_by_hand =
+                self.config.schedule == crate::config::Schedule::Manual && request == 0;
             may_touch && !first_by_hand && (request > 0 || time.is_some_and(|t| now >= t))
         };
         state.storage.disks.iter().filter(due).cloned().collect()
     }
 
     fn scan_disk(&self, disk: &Disk) {
-        let mounts = std::fs::read_to_string(self.roots.proc.join("self/mountinfo")).unwrap_or_default();
+        let mounts =
+            std::fs::read_to_string(self.roots.proc.join("self/mountinfo")).unwrap_or_default();
         // If the disk is not mounted, its path is an empty folder in RAM.
-        if !mounts.lines().filter_map(scan::parse_mount).any(|(point, ..)| point == disk.mount) {
+        if !mounts
+            .lines()
+            .filter_map(scan::parse_mount)
+            .any(|(point, ..)| point == disk.mount)
+        {
             return;
         }
         let options = scan::Options {
@@ -262,7 +285,9 @@ impl App {
         if names.iter().all(|n| state.scans.contains_key(n)) {
             let now = now();
             let sizes = library::folder_sizes(&state.scans, 1 << 30);
-            state.history.record_folders(now, sys::utc_offset(now), sizes);
+            state
+                .history
+                .record_folders(now, sys::utc_offset(now), sizes);
         }
     }
 
@@ -274,7 +299,11 @@ impl App {
                 1 => Some("parity check"),
                 _ => Some("mover"),
             };
-            self.state().scan = ScanStatus { disk: Some(disk.to_owned()), progress: *progress, waiting };
+            self.state().scan = ScanStatus {
+                disk: Some(disk.to_owned()),
+                progress: *progress,
+                waiting,
+            };
             if sys::stopping() {
                 return false;
             }
@@ -291,7 +320,10 @@ impl App {
         let (mut next_detail, mut next_findings) = (0, 0);
         while !sys::stopping() {
             if !broker::docker_present() {
-                self.state().docker = DockerState { error: Some("Docker is not running".into()), ..DockerState::default() };
+                self.state().docker = DockerState {
+                    error: Some("Docker is not running".into()),
+                    ..DockerState::default()
+                };
                 next_detail = 0;
                 nap(15);
                 continue;
@@ -341,18 +373,27 @@ impl App {
         let containers = docker::parse_containers(&client.ask(&Query::ContainersWithSize)?)?;
         let usage = docker::parse_usage(&client.ask(&Query::DiskUsage)?)?;
         let mut layers = HashMap::new();
-        for c in containers.iter().filter(|c| c.layer_bytes >= Some(INSPECT_LAYER_BYTES)) {
+        for c in containers
+            .iter()
+            .filter(|c| c.layer_bytes >= Some(INSPECT_LAYER_BYTES))
+        {
             // A container removed meanwhile is not an error for the others.
             if let Ok(entries) = self.inspect_layer(client, c) {
                 layers.insert(c.id.clone(), entries);
             }
         }
-        let logs = containers.iter().map(|c| (c.id.clone(), log_bytes(&c.id))).collect();
-        let mounts = std::fs::read_to_string(self.roots.proc.join("self/mountinfo")).unwrap_or_default();
+        let logs = containers
+            .iter()
+            .map(|c| (c.id.clone(), log_bytes(&c.id)))
+            .collect();
+        let mounts =
+            std::fs::read_to_string(self.roots.proc.join("self/mountinfo")).unwrap_or_default();
         let is_image = mounts
             .lines()
             .filter_map(scan::parse_mount)
-            .any(|(point, _, source)| point == Path::new(DOCKER_ROOT) && source.starts_with("/dev/loop"));
+            .any(|(point, _, source)| {
+                point == Path::new(DOCKER_ROOT) && source.starts_with("/dev/loop")
+            });
         let mut state = self.state();
         state.docker.containers = containers;
         state.docker.usage = Some(usage);
@@ -382,13 +423,32 @@ impl App {
     }
 
     fn refresh_findings(&self) {
-        let mounts = std::fs::read_to_string(self.roots.proc.join("self/mountinfo")).unwrap_or_default();
-        let points: Vec<PathBuf> = mounts.lines().filter_map(scan::parse_mount).map(|m| m.0).collect();
+        let mounts =
+            std::fs::read_to_string(self.roots.proc.join("self/mountinfo")).unwrap_or_default();
+        let points: Vec<PathBuf> = mounts
+            .lines()
+            .filter_map(scan::parse_mount)
+            .map(|m| m.0)
+            .collect();
         let (storage, docker, day, share_usage) = {
             let state = self.state();
             let now = now();
-            let day = state.history.report(Range { from: now - 86_400, to: now + 1 }, 1).containers;
-            (state.storage.clone(), state.docker.clone(), day, library::share_usage(&state.scans))
+            let day = state
+                .history
+                .report(
+                    Range {
+                        from: now - 86_400,
+                        to: now + 1,
+                    },
+                    1,
+                )
+                .containers;
+            (
+                state.storage.clone(),
+                state.docker.clone(),
+                day,
+                library::share_usage(&state.scans),
+            )
         };
         let host_paths = docker
             .containers
@@ -426,7 +486,10 @@ impl App {
 /// pool are checked for existence, because looking could wake an array disk.
 fn classify(source: &str, storage: &Storage, mount_points: &[PathBuf]) -> HostPath {
     let path = Path::new(source);
-    let mount = mount_points.iter().filter(|m| path.starts_with(m)).max_by_key(|m| m.as_os_str().len());
+    let mount = mount_points
+        .iter()
+        .filter(|m| path.starts_with(m))
+        .max_by_key(|m| m.as_os_str().len());
     let mount = mount.map_or(Path::new("/"), PathBuf::as_path);
     if path.starts_with("/mnt/user") || path.starts_with("/mnt/user0") {
         return HostPath::UserShare;
@@ -443,7 +506,11 @@ fn classify(source: &str, storage: &Storage, mount_points: &[PathBuf]) -> HostPa
     }
     if path.starts_with("/mnt") {
         let in_ram = mount == Path::new("/") || mount == Path::new("/mnt");
-        return if in_ram { HostPath::Ram } else { HostPath::External };
+        return if in_ram {
+            HostPath::Ram
+        } else {
+            HostPath::External
+        };
     }
     HostPath::Other
 }
@@ -454,11 +521,18 @@ fn log_bytes(id: &ContainerId) -> u64 {
     let dir = Path::new(DOCKER_ROOT).join("containers").join(id.as_str());
     let files = |dir: &Path| {
         let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
-        entries.filter_map(|e| Some((e.file_name(), e.metadata().ok()?))).collect::<Vec<_>>()
+        entries
+            .filter_map(|e| Some((e.file_name(), e.metadata().ok()?)))
+            .collect::<Vec<_>>()
     };
-    let json = files(&dir).into_iter().filter(|(name, _)| name.to_string_lossy().contains("-json.log"));
+    let json = files(&dir)
+        .into_iter()
+        .filter(|(name, _)| name.to_string_lossy().contains("-json.log"));
     let local = files(&dir.join("local-logs")).into_iter();
-    json.chain(local).filter(|(_, m)| m.is_file()).map(|(_, m)| m.blocks() * 512).sum()
+    json.chain(local)
+        .filter(|(_, m)| m.is_file())
+        .map(|(_, m)| m.blocks() * 512)
+        .sum()
 }
 
 #[cfg(test)]

@@ -120,7 +120,8 @@ pub fn scan(mount: &Path, now: Time, options: &Options, gate: Gate) -> Option<Di
             path.push(&name);
             if walk.is_excluded(&path) {
                 path.pop();
-            } else if let Some(child) = walk.read_folder(&path, name.to_string_lossy().into_owned()) {
+            } else if let Some(child) = walk.read_folder(&path, name.to_string_lossy().into_owned())
+            {
                 stack.push(child);
             } else {
                 walk.unreadable += 1;
@@ -147,16 +148,27 @@ pub fn scan(mount: &Path, now: Time, options: &Options, gate: Gate) -> Option<Di
 
 impl Walk<'_> {
     fn is_excluded(&self, relative: &Path) -> bool {
-        let snapshot = relative.file_name().is_some_and(|n| SNAPSHOT_DIRS.iter().any(|s| n == *s));
+        let snapshot = relative
+            .file_name()
+            .is_some_and(|n| SNAPSHOT_DIRS.iter().any(|s| n == *s));
         snapshot
             || self.options.exclude.iter().any(|e| e == relative)
-            || self.options.foreign_mounts.contains(&self.mount.join(relative))
+            || self
+                .options
+                .foreign_mounts
+                .contains(&self.mount.join(relative))
     }
 
     /// List one folder and close it again, so no descriptor stays open while we wait.
     fn read_folder(&mut self, relative: &Path, name: String) -> Option<Frame> {
         let entries = std::fs::read_dir(self.mount.join(relative)).ok()?;
-        let mut frame = Frame { folder: Folder { name, ..Folder::default() }, todo: Vec::new() };
+        let mut frame = Frame {
+            folder: Folder {
+                name,
+                ..Folder::default()
+            },
+            todo: Vec::new(),
+        };
         for entry in entries {
             let Ok(entry) = entry else {
                 self.unreadable += 1;
@@ -168,7 +180,9 @@ impl Walk<'_> {
                 continue;
             }
             match entry.metadata() {
-                Ok(meta) if meta.is_file() => self.add_file(&mut frame.folder, relative, &entry.file_name(), &meta),
+                Ok(meta) if meta.is_file() => {
+                    self.add_file(&mut frame.folder, relative, &entry.file_name(), &meta)
+                }
                 Ok(_) => {}
                 Err(_) => self.unreadable += 1, // deleted since the listing, or damaged
             }
@@ -176,8 +190,17 @@ impl Walk<'_> {
         Some(frame)
     }
 
-    fn add_file(&mut self, folder: &mut Folder, relative: &Path, name: &OsString, meta: &std::fs::Metadata) {
-        if meta.nlink() > 1 && self.hardlinks.len() < MAX_HARDLINKS && !self.hardlinks.insert((meta.dev(), meta.ino())) {
+    fn add_file(
+        &mut self,
+        folder: &mut Folder,
+        relative: &Path,
+        name: &OsString,
+        meta: &std::fs::Metadata,
+    ) {
+        if meta.nlink() > 1
+            && self.hardlinks.len() < MAX_HARDLINKS
+            && !self.hardlinks.insert((meta.dev(), meta.ino()))
+        {
             return; // another name for a file already counted
         }
         let allocated = meta.blocks().saturating_mul(512);
@@ -267,7 +290,8 @@ mod tests {
     use std::fs;
 
     fn fixture(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("usagelens-scan-{name}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("usagelens-scan-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -279,7 +303,12 @@ mod tests {
     }
 
     fn run(mount: &Path, exclude: &[PathBuf], foreign: &HashSet<PathBuf>) -> DiskScan {
-        let options = Options { min_file: 1000, exclude, foreign_mounts: foreign, rest_percent: 0 };
+        let options = Options {
+            min_file: 1000,
+            exclude,
+            foreign_mounts: foreign,
+            rest_percent: 0,
+        };
         scan(mount, 0, &options, &mut |_| true).unwrap()
     }
 
@@ -292,9 +321,15 @@ mod tests {
         let scan = run(&dir, &[], &HashSet::new());
         assert_eq!(scan.root.files, 3);
         assert!(scan.root.bytes >= 300_000);
-        assert_eq!(scan.root.bytes, scan.root.children.iter().map(|c| c.bytes).sum::<u64>());
+        assert_eq!(
+            scan.root.bytes,
+            scan.root.children.iter().map(|c| c.bytes).sum::<u64>()
+        );
         assert_eq!(scan.root.children[0].name, "media");
-        assert!(scan.root.children[0].children.is_empty(), "small folders are folded");
+        assert!(
+            scan.root.children[0].children.is_empty(),
+            "small folders are folded"
+        );
         let found: Vec<_> = scan.files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(found, ["media/a/one.mkv", "media/two.mkv"]);
     }
@@ -313,21 +348,42 @@ mod tests {
     #[test]
     fn exclusions_snapshots_and_other_mounts_are_skipped() {
         let dir = fixture("skip");
-        for name in ["keep/a", "system/docker/b", ".snapshots/c", "keep/.zfs/d", "other/e"] {
+        for name in [
+            "keep/a",
+            "system/docker/b",
+            ".snapshots/c",
+            "keep/.zfs/d",
+            "other/e",
+        ] {
             file(dir.join(name), 5000);
         }
         let foreign = HashSet::from([dir.join("other")]);
         let scan = run(&dir, &["system/docker".into()], &foreign);
-        assert_eq!(scan.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["keep/a"]);
+        assert_eq!(
+            scan.files
+                .iter()
+                .map(|f| f.path.as_str())
+                .collect::<Vec<_>>(),
+            ["keep/a"]
+        );
     }
 
     #[test]
     fn cancelling_stops_immediately() {
         let dir = fixture("cancel");
         file(dir.join("a/b/c"), 1);
-        let options = Options { min_file: 1, exclude: &[], foreign_mounts: &HashSet::new(), rest_percent: 0 };
+        let options = Options {
+            min_file: 1,
+            exclude: &[],
+            foreign_mounts: &HashSet::new(),
+            rest_percent: 0,
+        };
         let mut calls = 0;
-        assert!(scan(&dir, 0, &options, &mut |_| { calls += 1; false }).is_none());
+        assert!(scan(&dir, 0, &options, &mut |_| {
+            calls += 1;
+            false
+        })
+        .is_none());
         assert_eq!(calls, 1);
     }
 
@@ -352,6 +408,9 @@ mod tests {
 34 1 9:1 / /mnt/tank2 rw - xfs /dev/md1p1 rw
 garbage";
         let found = foreign_mounts(info, Path::new("/mnt/tank"));
-        assert_eq!(found, HashSet::from(["/mnt/tank/bak".into(), "/mnt/tank/my img".into()]));
+        assert_eq!(
+            found,
+            HashSet::from(["/mnt/tank/bak".into(), "/mnt/tank/my img".into()])
+        );
     }
 }

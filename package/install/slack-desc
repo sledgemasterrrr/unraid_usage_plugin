@@ -1,0 +1,5 @@
+usagelens: usagelens (read-only storage and container usage for Unraid)
+usagelens:
+usagelens: Shows what uses your storage and which containers read and write.
+usagelens: Observes only: the kernel blocks it from changing or deleting files.
+usagelens:

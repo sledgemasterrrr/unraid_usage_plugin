@@ -46,19 +46,28 @@ fn parse_args() -> Result<Args, String> {
 fn run() -> Result<(), String> {
     let args = parse_args()?;
     if args.check {
-        return lock_down(Role::Main { inspect_processes: true });
+        return lock_down(Role::Main {
+            inspect_processes: true,
+        });
     }
     let text = std::fs::read_to_string(args.data.join("usagelens.cfg")).unwrap_or_default();
     let config = Config::parse(&text);
 
     // Still single-threaded and root. The broker gets none of the files opened below.
     let docker = sys::fork_with(broker::serve).map_err(|e| format!("starting broker: {e}"))?;
-    let mut store = Store::open(&args.data).map_err(|e| format!("opening history in {}: {e}", args.data.display()))?;
-    let listener = UnixListener::bind(&args.socket).map_err(|e| format!("binding {}: {e}", args.socket.display()))?;
-    lock_down(Role::Main { inspect_processes: config.estimate_shares })?;
+    let mut store = Store::open(&args.data)
+        .map_err(|e| format!("opening history in {}: {e}", args.data.display()))?;
+    let listener = UnixListener::bind(&args.socket)
+        .map_err(|e| format!("binding {}: {e}", args.socket.display()))?;
+    lock_down(Role::Main {
+        inspect_processes: config.estimate_shares,
+    })?;
 
     sys::catch_stop_signals();
-    let history = store.load().and_then(|b| History::decode(&b)).filter(History::is_consistent);
+    let history = store
+        .load()
+        .and_then(|b| History::decode(&b))
+        .filter(History::is_consistent);
     let app = App::new(config, args.roots, history.unwrap_or_default());
     eprintln!("running read-only; the kernel now refuses any change to files");
     std::thread::scope(|threads| {

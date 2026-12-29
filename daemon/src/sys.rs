@@ -39,7 +39,10 @@ pub fn fs_space(path: &Path) -> Option<(u64, u64)> {
         st.assume_init()
     };
     let block = st.f_bsize as u64;
-    Some((block.checked_mul(st.f_blocks)?, block.checked_mul(st.f_bavail)?))
+    Some((
+        block.checked_mul(st.f_blocks)?,
+        block.checked_mul(st.f_bavail)?,
+    ))
 }
 
 /// The server's UTC offset in seconds at the given moment (daylight saving included).
@@ -70,7 +73,9 @@ pub fn lowest_priority() {
 pub fn lowest_priority() {}
 
 /// Split off a child process connected by a socket pair. Call before any thread exists.
-pub fn fork_with(child: impl FnOnce(std::os::unix::net::UnixStream)) -> std::io::Result<std::os::unix::net::UnixStream> {
+pub fn fork_with(
+    child: impl FnOnce(std::os::unix::net::UnixStream),
+) -> std::io::Result<std::os::unix::net::UnixStream> {
     let (ours, theirs) = std::os::unix::net::UnixStream::pair()?;
     // SAFETY: single-threaded at this point, so the child may run arbitrary code.
     match unsafe { libc::fork() } {

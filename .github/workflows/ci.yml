@@ -1,0 +1,72 @@
+name: CI
+on:
+  push:
+    branches: [main]
+    tags: ['20*']
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          rustup toolchain install stable --profile minimal -c clippy -c rustfmt -t x86_64-unknown-linux-musl
+          sudo apt-get update -q && sudo apt-get install -yq xfsprogs btrfs-progs socat jq shellcheck php-cli
+      - name: Format and lint
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          shellcheck build.sh tests/*.sh package/usr/local/emhttp/plugins/usagelens/{scripts,event}/*
+          find package -name '*.php' -print0 | xargs -0 -n1 php -l
+          for f in package/usr/local/emhttp/plugins/usagelens/*.page; do sed '1,/^---$/d' "$f" > /tmp/page.php; php -l /tmp/page.php; done
+          for f in package/usr/local/emhttp/plugins/usagelens/*.js; do node --check "$f"; done
+      - name: Forbidden patterns
+        run: |
+          ! grep -rnE 'innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(' package
+          ! grep -rnE 'shell_exec|\bexec\(|system\(|passthru|popen|proc_open|unlink|file_put_contents|fopen' package --include='*.php' --include='*.page'
+          # Only these files may contain unsafe code.
+          test "$(grep -rlE 'allow\(unsafe_code\)' daemon/src | sort | tr '\n' ' ')" = "daemon/src/sandbox.rs daemon/src/sys.rs "
+      - name: Unit tests
+        run: cargo test --locked
+      - name: Lock-down test on a real kernel
+        run: |
+          cargo test --locked --target x86_64-unknown-linux-musl --test sandbox --no-run
+          sudo -E env "PATH=$PATH" cargo test --locked --target x86_64-unknown-linux-musl --test sandbox -- --ignored
+          sudo chown -R "$USER" target ~/.cargo
+      - name: Known vulnerabilities in dependencies
+        run: |
+          curl -sSfL https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv0.21.2/cargo-audit-x86_64-unknown-linux-musl-v0.21.2.tgz | tar xz -C /tmp
+          /tmp/cargo-audit-*/cargo-audit audit
+      - name: Build package
+        run: |
+          version=${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '2000.01.01' }}
+          ./build.sh "$version"
+          tar tvf dist/*.txz | tee /tmp/list
+          ! grep -vE '^(drwxr-xr-x|-rwxr-xr-x|-rw-r--r--) root/root ' /tmp/list
+      - name: End-to-end with real disks and Docker
+        run: |
+          # Unraid has no systemd, so its Docker uses the cgroupfs driver.
+          echo '{"exec-opts":["native.cgroupdriver=cgroupfs"]}' | sudo tee /etc/docker/daemon.json
+          sudo systemctl restart docker
+          sudo CI=true tests/integration.sh target/x86_64-unknown-linux-musl/release/usagelensd
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package
+          path: dist/
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: package
+          path: dist
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "Usage Lens $GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

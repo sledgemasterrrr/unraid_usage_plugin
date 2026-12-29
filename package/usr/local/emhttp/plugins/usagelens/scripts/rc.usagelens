@@ -1,0 +1,71 @@
+#!/bin/bash
+# Service control for Usage Lens: start | stop | restart | status
+# emhttp waits for this script, so every wait here is bounded.
+
+DAEMON=/usr/local/sbin/usagelensd
+RUN=/var/run/usagelens
+PIDFILE=$RUN/usagelens.pid
+CONFIG=/boot/config/plugins/usagelens
+
+running_pid() {
+  local pid
+  pid=$(cat "$PIDFILE" 2>/dev/null)
+  [[ $pid =~ ^[0-9]+$ && $(cat "/proc/$pid/comm" 2>/dev/null) == usagelensd ]] && echo "$pid"
+}
+
+array_started() {
+  grep -q '^fsState="Started"' /var/local/emhttp/var.ini 2>/dev/null
+}
+
+start() {
+  if grep -q '^SERVICE="disable"' "$CONFIG/usagelens.cfg" 2>/dev/null; then
+    echo "Usage Lens is disabled in its settings."
+    return 0
+  fi
+  if [[ -n $(running_pid) ]]; then
+    echo "Usage Lens is already running."
+    return 0
+  fi
+  if ! array_started; then
+    echo "Usage Lens will start with the array."
+    return 0
+  fi
+  mkdir -p "$CONFIG" "$RUN" && chmod 700 "$RUN" || return 1
+  # Our own leftovers from an unclean stop.
+  rm -f "$RUN/usagelens.sock" "$PIDFILE"
+  cd / || return 1
+  setsid "$DAEMON" </dev/null > >(exec logger -t usagelens >/dev/null 2>&1) 2>&1 &
+  echo $! >"$PIDFILE"
+  sleep 0.5
+  if [[ -z $(running_pid) ]]; then
+    echo "Usage Lens did not start. See the system log for the reason."
+    return 1
+  fi
+  echo "Usage Lens started."
+}
+
+stop() {
+  local pid
+  pid=$(running_pid)
+  if [[ -z $pid ]]; then
+    echo "Usage Lens is not running."
+    return 0
+  fi
+  kill -TERM "$pid" 2>/dev/null
+  for _ in {1..25}; do
+    [[ -z $(running_pid) ]] && break
+    sleep 0.2
+  done
+  # Safe: it only ever reads, and its history survives an interrupted save.
+  [[ -n $(running_pid) ]] && kill -KILL "$pid" 2>/dev/null
+  rm -f "$PIDFILE"
+  echo "Usage Lens stopped."
+}
+
+case "$1" in
+  start) start ;;
+  stop) stop ;;
+  restart) stop; start ;;
+  status) [[ -n $(running_pid) ]] && echo "running" || { echo "stopped"; exit 1; } ;;
+  *) echo "usage: $0 start|stop|restart|status"; exit 1 ;;
+esac

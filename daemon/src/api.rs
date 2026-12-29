@@ -58,8 +58,13 @@ impl Params {
     fn range(&self) -> Result<Range, String> {
         let now = now();
         match (self.text("range"), self.number("from"), self.number("to")) {
-            (Some("24h"), ..) => Ok(Range { from: now - 86_400, to: now + 1 }),
-            (Some(name), ..) => named_range(name, now, &sys::utc_offset).ok_or("unknown range".into()),
+            (Some("24h"), ..) => Ok(Range {
+                from: now - 86_400,
+                to: now + 1,
+            }),
+            (Some(name), ..) => {
+                named_range(name, now, &sys::utc_offset).ok_or("unknown range".into())
+            }
             (None, Some(from), Some(to)) if 0 <= from && from < to && to <= now + 366 * 86_400 => {
                 Ok(Range { from, to })
             }
@@ -74,7 +79,9 @@ fn decode(s: &str) -> String {
     let mut i = 0;
     while i < b.len() {
         let hex = b.get(i + 1..i + 3).filter(|_| b[i] == b'%');
-        let byte = hex.and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok());
+        let byte = hex
+            .and_then(|h| std::str::from_utf8(h).ok())
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
         out.push(byte.unwrap_or(if b[i] == b'+' { b' ' } else { b[i] }));
         i += if byte.is_some() { 3 } else { 1 };
     }
@@ -93,7 +100,10 @@ pub fn handle(app: &App, request: &str) -> Result<Value, String> {
             let name = p.text("name").ok_or("name is missing")?;
             Ok(json!({ "points": app.state().history.container_points(name, p.range()?) }))
         }
-        ("GET", "/tree") => Ok(json!(library::list(&app.state().scans, p.text("path").unwrap_or("")))),
+        ("GET", "/tree") => Ok(json!(library::list(
+            &app.state().scans,
+            p.text("path").unwrap_or("")
+        ))),
         ("GET", "/files") => Ok(files(app, &p)),
         ("GET", "/docker") => Ok(json!(app.state().docker)),
         ("POST", "/scan") => {
@@ -125,7 +135,7 @@ fn status(app: &App) -> Value {
         .collect::<serde_json::Map<_, _>>()
         .into();
     json!({
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": option_env!("USAGELENS_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
         "now": now,
         "offset": sys::utc_offset(now),
         "started": app.started,
@@ -145,13 +155,26 @@ fn summary(app: &App) -> Value {
     let state = app.state();
     let now = now();
     let change = |name| named_range(name, now, &sys::utc_offset).map(|r| state.history.change(r));
-    let today = named_range("today", now, &sys::utc_offset).unwrap_or(Range { from: now - 86_400, to: now + 1 });
+    let today = named_range("today", now, &sys::utc_offset).unwrap_or(Range {
+        from: now - 86_400,
+        to: now + 1,
+    });
     let mut top = state.history.report(today, 1).containers;
     top.truncate(3);
-    let (size, free) = state.storage.disks.iter().fold((0, 0), |(s, f), d| (s + d.size, f + d.free));
-    let urgent = state.docker.findings.iter().filter(|f| f.severity != crate::model::Severity::Info).count();
+    let (size, free) = state
+        .storage
+        .disks
+        .iter()
+        .fold((0, 0), |(s, f), d| (s + d.size, f + d.free));
+    let urgent = state
+        .docker
+        .findings
+        .iter()
+        .filter(|f| f.severity != crate::model::Severity::Info)
+        .count();
     json!({
         "now": now,
+        "offset": sys::utc_offset(now),
         "since": state.history.since,
         "today": change("today"), "week": change("week"),
         "month": change("month"), "year": change("year"),
@@ -166,15 +189,20 @@ fn report(app: &App, p: &Params) -> Result<Value, String> {
     let range = p.range()?;
     let state = app.state();
     let mut out = json!(state.history.report(range, MAX_POINTS));
-    out["folders"] = json!(state.history.folder_growth(range).map(|(from, to, rows)| {
-        json!({ "from": from, "to": to, "rows": rows.into_iter().take(50).collect::<Vec<_>>() })
+    out["folders"] = json!(state.history.folder_growth(range).map(|mut growth| {
+        growth.rows.truncate(50);
+        growth
     }));
     Ok(out)
 }
 
 fn files(app: &App, p: &Params) -> Value {
     let now = now();
-    let days = |key| p.number(key).filter(|d| (0..100_000).contains(d)).map(|d| now - d * 86_400);
+    let days = |key| {
+        p.number(key)
+            .filter(|d| (0..100_000).contains(d))
+            .map(|d| now - d * 86_400)
+    };
     let query = Search {
         min: p.size("min").unwrap_or(0),
         max: p.size("max"),
@@ -209,8 +237,15 @@ mod tests {
     #[test]
     fn every_route_answers_on_an_empty_system() {
         let app = app();
-        for path in ["/status", "/summary", "/report?range=week", "/tree?path=a%2Fb", "/files?min=10", "/docker",
-            "/container?name=x&from=1&to=2"] {
+        for path in [
+            "/status",
+            "/summary",
+            "/report?range=week",
+            "/tree?path=a%2Fb",
+            "/files?min=10",
+            "/docker",
+            "/container?name=x&from=1&to=2",
+        ] {
             handle(&app, &format!("GET {path}")).unwrap_or_else(|e| panic!("{path}: {e}"));
         }
     }
@@ -218,12 +253,26 @@ mod tests {
     #[test]
     fn nonsense_is_an_error_not_a_crash() {
         let app = app();
-        for line in ["", "GET", "GET /nope", "DELETE /files", "POST /files", "GET /scan", "GET /report",
-            "GET /report?from=5&to=1", "GET /report?from=-9223372036854775808&to=9223372036854775807",
-            "GET /report?range=%ff%", "GET /container"] {
+        for line in [
+            "",
+            "GET",
+            "GET /nope",
+            "DELETE /files",
+            "POST /files",
+            "GET /scan",
+            "GET /report",
+            "GET /report?from=5&to=1",
+            "GET /report?from=-9223372036854775808&to=9223372036854775807",
+            "GET /report?range=%ff%",
+            "GET /container",
+        ] {
             assert!(handle(&app, line).is_err(), "{line}");
         }
-        handle(&app, "GET /files?min=-1&max=99999999999999999999&older_days=9223372036854775807&limit=-5").unwrap();
+        handle(
+            &app,
+            "GET /files?min=-1&max=99999999999999999999&older_days=9223372036854775807&limit=-5",
+        )
+        .unwrap();
     }
 
     #[test]

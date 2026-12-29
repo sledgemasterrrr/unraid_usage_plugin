@@ -82,6 +82,8 @@ pub struct Share {
     /// `no`, `yes`, `only`, `prefer` as stored by Unraid.
     pub use_cache: String,
     pub pool: Option<String>,
+    /// Set when the share's secondary storage is another pool instead of the array.
+    pub pool2: Option<String>,
     pub exclusive: bool,
 }
 

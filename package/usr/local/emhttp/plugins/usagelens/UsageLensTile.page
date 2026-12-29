@@ -1,0 +1,19 @@
+Menu="Dashboard:0"
+Cond="is_file('/usr/local/emhttp/plugins/usagelens/usagelens-tile.js')"
+---
+<?php
+$ulAsset = fn($file) => autov("/plugins/usagelens/$file", true);
+$mytiles['usagelens']['column2'] = <<<EOT
+<tbody title="Usage Lens">
+<tr><td>
+<span class="tile-header"><span class="tile-header-left"><i class="fa fa-pie-chart f32"></i>
+<div class="section"><h3 class="tile-header-main">Storage changes</h3><span>Added and removed</span></div></span>
+<span class="tile-header-right"><span class="tile-header-right-controls"><a href="/UsageLens" title="Open Usage Lens"><i class="fa fa-fw fa-external-link control"></i></a></span></span></span>
+</td></tr>
+<tr><td><div id="usagelens-tile" class="ul ul-dash"></div></td></tr>
+</tbody>
+EOT;
+?>
+<link rel="stylesheet" href="<?=$ulAsset('usagelens.css')?>">
+<script src="<?=$ulAsset('usagelens-lib.js')?>"></script>
+<script>$(function(){ $.getScript('<?=$ulAsset('usagelens-tile.js')?>'); });</script>

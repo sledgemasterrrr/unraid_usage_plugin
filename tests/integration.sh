@@ -1,0 +1,150 @@
+#!/bin/bash
+# End-to-end test on a throwaway Linux machine with real disks (loop devices) and real Docker.
+# Never run this on a real server: it formats loop images and mounts them under /mnt.
+set -euo pipefail
+[[ ${CI:-} == true && $EUID -eq 0 ]] || { echo "only for CI, as root"; exit 1; }
+bin=$(realpath "$1"); root=$(cd "$(dirname "$0")/.." && pwd); work=$(mktemp -d)
+emhttp=$work/emhttp; data=$work/data; sock=$work/run.sock
+mkdir -p "$emhttp" "$data"
+step() { echo; echo "=== $*"; }
+fail() { echo "FAILED: $*"; echo "--- daemon log"; cat "$work/log"; exit 1; }
+ask() { printf '%s\n' "$1" | timeout 20 socat -t20 - "UNIX-CONNECT:$sock"; }
+check() { # description, jq filter, json
+  jq -e "$2" >/dev/null <<<"$3" || { jq . <<<"$3" | head -150; fail "$1"; }
+  echo "ok: $1"
+}
+wait_for() { # seconds, description, request, jq filter
+  for ((i = 0; i < $1; i++)); do
+    reply=$(ask "$3") && jq -e "$4" >/dev/null 2>&1 <<<"$reply" && { echo "ok: $2 (${i}s)"; return; }
+    sleep 1
+  done
+  jq . <<<"$reply" | head -150; fail "$2"
+}
+
+step "two real filesystems, laid out like Unraid"
+for d in disk1:xfs cache:btrfs; do
+  name=${d%:*}
+  truncate -s 1500M "$work/$name.img"
+  mkfs."${d#*:}" -q "$work/$name.img"
+  mkdir -p "/mnt/$name"
+  mount -o loop,noatime "$work/$name.img" "/mnt/$name"
+done
+loop_of() { basename "$(findmnt -no SOURCE "$1")"; }
+mkdir -p /mnt/disk1/media/tv /mnt/cache/appdata/app "/mnt/disk1/we ird"
+btrfs -q subvolume create /mnt/cache/domains
+fallocate -l 300M /mnt/disk1/media/tv/show.mkv
+fallocate -l 150M /mnt/cache/domains/vm.img
+truncate -s 20G /mnt/disk1/media/sparse.img
+printf 'x' > "/mnt/disk1/we ird/<img src=x onerror=alert(1)>.txt"
+printf 'x' > "$(printf '/mnt/disk1/media/bad\xff\nname')"
+cat > "$emhttp/disks.ini" <<INI
+["parity"]
+name="parity"
+device="sdz"
+type="Parity"
+status="DISK_OK"
+["disk1"]
+name="disk1"
+device="$(loop_of /mnt/disk1)"
+type="Data"
+status="DISK_OK"
+spundown="0"
+fsStatus="Mounted"
+fsType="xfs"
+fsMountpoint="/mnt/disk1"
+fsSize="1500000"
+fsFree="1000000"
+rotational="1"
+["cache"]
+name="cache"
+device="$(loop_of /mnt/cache)"
+type="Cache"
+status="DISK_OK"
+spundown="0"
+fsStatus="Mounted"
+fsType="btrfs"
+fsMountpoint="/mnt/cache"
+fsSize="1500000"
+fsFree="1200000"
+rotational="0"
+INI
+printf 'fsState="Started"\nmdState="STARTED"\nmdResync="0"\nmdResyncPos="0"\n' > "$emhttp/var.ini"
+printf '["media"]\nname="media"\nuseCache="no"\ncachePool=""\n["appdata"]\nname="appdata"\nuseCache="only"\ncachePool="cache"\n' > "$emhttp/shares.ini"
+
+step "containers: one healthy, one writing to a path that is almost its mapping"
+docker pull -q alpine:3 >/dev/null
+docker run -d --name good -v /mnt/cache/appdata/app:/config alpine:3 sleep infinity >/dev/null
+docker run -d --name lost -v /mnt/disk1/media:/downloads alpine:3 \
+  sh -c 'mkdir -p /download && dd if=/dev/urandom of=/download/big.bin bs=1M count=260 && sleep infinity' >/dev/null
+docker run -d --name ram -v /mnt/nopool/appdata:/config alpine:3 sleep infinity >/dev/null
+for _ in {1..60}; do docker exec lost sh -c '[ $(stat -c %s /download/big.bin) -ge 272629760 ]' 2>/dev/null && break; sleep 1; done
+containers_before=$(docker ps -aq --no-trunc | sort | sha256sum)
+fingerprint() { find /mnt/disk1 /mnt/cache -printf '%p %s %m %U %T@ %C@ %A@ %i\n' | sort | sha256sum; }
+before=$(fingerprint)
+
+step "start"
+echo 'MIN_FILE_MB="100"' > "$data/usagelens.cfg"
+start() { "$bin" --data "$data" --socket "$sock" --emhttp "$emhttp" 2>>"$work/log" & pid=$!; }
+start
+for _ in {1..50}; do [[ -S $sock ]] && ask 'GET /status' >/dev/null 2>&1 && break; sleep 0.2; done
+check "answers and reports the lock" '.locked == true' "$(ask 'GET /status')"
+
+step "both processes are locked down"
+broker=$(pgrep -P $pid)
+for p in $pid $broker; do
+  grep -E '^(Uid|CapEff|CapBnd|Seccomp|NoNewPrivs):' /proc/$p/status
+  [[ $(awk '/^Seccomp:/{print $2}' /proc/$p/status) == 2 ]] || fail "no seccomp on $p"
+  [[ $(awk '/^NoNewPrivs:/{print $2}' /proc/$p/status) == 1 ]] || fail "no_new_privs missing on $p"
+  [[ $(awk '/^Uid:/{print $2$3$4$5}' /proc/$p/status) != *0000* ]] || fail "$p is root"
+done
+[[ $(awk '/^CapEff:/{print $2}' /proc/$pid/status) == 0000000000080004 ]] || fail "unexpected daemon capabilities"
+[[ $(awk '/^CapEff:/{print $2}' /proc/$broker/status) == 0000000000000000 ]] || fail "broker has capabilities"
+for t in /proc/$pid/task/*; do grep -q '^Seccomp:.*2' "$t/status" || fail "thread without seccomp"; done
+
+step "folder scan and search"
+wait_for 60 "sees both disks" 'GET /status' '.storage.disks | length == 2'
+ask 'POST /scan' >/dev/null
+wait_for 60 "both disks scanned" 'GET /status' '.scans | length == 2'
+files=$(ask 'GET /files?min=100000000')
+check "finds the big files, including inside a btrfs subvolume" '[.files[].path] | contains(["media/tv/show.mkv","domains/vm.img","media/sparse.img"])' "$files"
+check "knows a sparse file is not really 20 GB" '.files[] | select(.path == "media/sparse.img") | .allocated < 1000000' "$files"
+check "threshold works" '.count == 1' "$(ask 'GET /files?min=10000000000')"
+check "folder sizes" '.entries[] | select(.name == "media") | .bytes >= 314572800' "$(ask 'GET /tree?path=')"
+
+step "docker checks"
+ask 'POST /docker' >/dev/null
+wait_for 120 "sizes measured" 'GET /docker' '.measured > 0 and .measuring == false'
+docker_reply=$(ask 'GET /docker')
+check "lists every container" '[.containers[].name] | contains(["good","lost","ram"])' "$docker_reply"
+wait_for 90 "finds the wrong path" 'GET /docker' '[.findings[] | select(.container == "lost" and .rule == "path-near-miss")] | length == 1'
+wait_for 5 "finds data going to RAM" 'GET /docker' '[.findings[] | select(.container == "ram" and .rule == "host-path-ram")] | length == 1'
+check "leaves the healthy container alone" '[.findings[] | select(.container == "good")] | length == 0' "$(ask 'GET /docker')"
+
+step "container traffic is measured and lands on the right disk"
+sleep 65
+docker exec good sh -c 'dd if=/dev/zero of=/config/t bs=1M count=200 conv=fsync 2>/dev/null; rm /config/t'
+wait_for 100 "200 MB to cache by 'good'" 'GET /report?range=24h' '[.containers[] | select(.name == "good") | .pool.write] | add // 0 | . > 190000000 and . < 320000000'
+
+step "nothing changed"
+[[ $(docker ps -aq --no-trunc | sort | sha256sum) == "$containers_before" ]] || fail "containers changed"
+fallocate -l 200M /mnt/disk1/added.bin; sync
+wait_for 320 "added data is noticed" 'GET /summary' '.today.added > 180000000 and .today.added < 260000000'
+rm /mnt/disk1/added.bin
+
+step "bad input"
+for bad in 'DELETE /containers' 'GET /files?min=%00%ff' 'GET' '' 'GET /tree?path=../../etc' "GET /$(head -c 20000 /dev/zero | tr '\0' a)"; do ask "$bad" >/dev/null || true; done
+kill -0 $pid || fail "died on bad input"
+
+step "clean stop, saved history, disks free to unmount"
+grep -E 'VmRSS|Threads' /proc/$pid/status
+kill -TERM $pid; time wait $pid || fail "bad exit code"
+! kill -0 "$broker" 2>/dev/null || { sleep 1; ! kill -0 "$broker" 2>/dev/null || fail "broker survived"; }
+rm -f "$sock"; start; sleep 1
+check "history survived a restart" '.today.added > 180000000' "$(ask 'GET /summary')"
+kill -KILL $pid; wait $pid 2>/dev/null || true; rm -f "$sock"; start; sleep 1
+check "history survived a crash" '.today.added > 180000000' "$(ask 'GET /summary')"
+ask 'POST /scan' >/dev/null; kill -TERM $pid; wait $pid || true
+docker rm -f good lost ram >/dev/null
+rm -rf /mnt/cache/appdata/app/* # what the 'good' container wrote during the test
+umount /mnt/disk1 /mnt/cache || fail "a disk was still in use"
+echo; echo "ALL PASSED"; echo "(fingerprint before containers wrote: $before)"
