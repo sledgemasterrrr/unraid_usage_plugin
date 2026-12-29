@@ -81,11 +81,12 @@ fn run() -> Result<(), String> {
         ),
     };
     let app = App::new(config, args.roots, history.unwrap_or_default());
+    app.guard.keep_note(switch);
     app.restore_scans(&cache);
     eprintln!("running read-only; the kernel now refuses any change to files");
     let (hangs, notes) = std::sync::mpsc::channel();
     std::thread::scope(|threads| {
-        threads.spawn(|| app.guard.write_note(notes, &switch));
+        threads.spawn(|| app.guard.write_note(notes));
         threads.spawn(|| app.guard.watch(hangs));
         threads.spawn(|| {
             let client = Client::new(probe);

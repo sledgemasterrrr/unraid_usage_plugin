@@ -24,7 +24,7 @@ $select = function (string $name, array $options) use ($cfg) {
 <input type="hidden" name="#arg[2]" value="<?=$off[1] ?? ''?>">
 <?php if ($off): ?>
 
-<p><b><?=$off[0]?></b> That was on <?=date('Y-m-d \a\t H:i', $off[1])?>. To start it again, choose Yes below and press Apply.</p>
+<p><b><?=$off[0]?></b> That began on <?=date('Y-m-d \a\t H:i', $off[1])?>. To start it again, choose Yes below and press Apply.</p>
 <?php endif; ?>
 
 Run Usage Lens:

@@ -253,6 +253,7 @@ impl App {
             }
             nap(1);
         }
+        self.guard.end_of_work();
         self.save(&mut store);
     }
 
@@ -537,6 +538,13 @@ impl App {
         // From before the scan, so that changes during the scan are noticed too.
         let free = sys::fs_space(&disk.mount).map_or(0, |s| s.1);
         let written = written(&self.roots, &all_devices(&self.state().storage.disks));
+        let _work = match self.guard.heavy_work() {
+            Ok(work) => work,
+            Err(e) => {
+                eprintln!("not scanning, because the flash drive cannot be written: {e}");
+                return ScanResult::Failed;
+            }
+        };
         let Some(mut result) = scan::scan(&disk.mount, now(), &options, &mut gate) else {
             return ScanResult::Failed;
         };
@@ -621,7 +629,12 @@ impl App {
             _ => None,
         };
         if result.is_ok() && self.docker_step(ASKED, RUNNING) {
-            result = self.measure_docker(client);
+            result = match self.guard.heavy_work() {
+                Ok(_work) => self.measure_docker(client),
+                Err(e) => Err(Trouble::Failed(format!(
+                    "The flash drive cannot be written: {e}."
+                ))),
+            };
             self.docker_job.store(IDLE, Relaxed);
             plan.findings = at;
             let mut state = self.state();

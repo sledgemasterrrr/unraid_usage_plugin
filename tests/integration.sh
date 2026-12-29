@@ -317,7 +317,33 @@ echo 'SERVICE="enable"' > $cfg; "$rc" apply ""
 "$rc" apply "$(stat -c %Y $off)"
 [[ $(pgrep -xc usagelensd) == 3 && $(cat $off) == "Usage Lens off switch: 0" ]] || fail "could not be switched on again"
 "$rc" stop
-for foreign in 'Usage Lens off switch: 1 or not\n' 'Usage Lens off switch: 1\0' 'Usage Lens off switch: 4\n' 'hello\n'; do
+
+step "killed while it scans, it stays off; killed at rest or stopped while it scans, it starts again"
+# Many folders, and rests between them, so that there is time to end it half-way.
+mkdir -p /mnt/disk1/many; (cd /mnt/disk1/many; seq 1 60000 | xargs mkdir)
+printf 'SERVICE="enable"\nSCAN="manual"\nSCAN_SPEED="gentle"\n' > $cfg
+daemon() { cat /var/run/usagelens/usagelens.pid; }
+local_ask() { printf '%s\n' "$1" | timeout 20 socat -t20 - UNIX-CONNECT:/var/run/usagelens/usagelens.sock; }
+scanning() {
+  sleep 2; local_ask 'POST /scan' >/dev/null
+  for ((i = 0; i < 200; i++)); do
+    [[ $(local_ask 'GET /status' | jq -r '.scan.disk // ""') == disk1 && $(cat $off) == *4 ]] && return
+    sleep 0.1
+  done
+  fail "no scan to interrupt, so this would test nothing: $(cat $off)"
+}
+"$rc" start; scanning
+"$rc" stop; [[ $(cat $off) == *0 ]] || fail "a normal stop during a scan looks like a crash"
+"$rc" start; sleep 2; kill -KILL "$(daemon)"
+ends_within 5 pgrep -x usagelensd; [[ $(cat $off) == *0 ]] || fail "at rest, but noted work"
+"$rc" start; scanning; kill -KILL "$(daemon)"; ends_within 5 pgrep -x usagelensd
+"$rc" start | tee "$work/verb"; grep -q "while it was measuring" "$work/verb" || fail "does not say why nothing starts"
+! pgrep -x usagelensd || fail "started again after a crash during a scan"
+"$rc" apply "$(stat -c %Y $off)"
+[[ $(pgrep -xc usagelensd) == 3 && $(cat $off) == *0 ]] || fail "could not be switched on again"
+"$rc" stop; rm -r /mnt/disk1/many
+
+for foreign in 'Usage Lens off switch: 1 or not\n' 'Usage Lens off switch: 1\0' 'Usage Lens off switch: 5\n' 'hello\n'; do
   # shellcheck disable=SC2059 # it is a format
   printf "$foreign" > $off; before=$(sha256sum $off)
   ! "$rc" apply "$(stat -c %Y $off)" || fail "started with a file that is not ours"
