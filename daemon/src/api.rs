@@ -190,6 +190,7 @@ fn status(app: &App) -> Value {
         "since": state.history.since,
         // The daemon exits if the kernel lock cannot be proven, so answering at all means locked.
         "locked": true,
+        "limited": sys::is_limited(&app.roots),
         "storage": state.storage,
         "storage_error": state.storage_error,
         "scans": scans,

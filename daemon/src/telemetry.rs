@@ -71,6 +71,19 @@ pub fn written(roots: &Roots, devices: &[String]) -> BTreeMap<String, u64> {
     devices.iter().filter_map(bytes).collect()
 }
 
+/// Bytes read from and written to each of these devices so far.
+pub fn traffic(roots: &Roots, devices: &[String]) -> BTreeMap<String, u64> {
+    let (_, sectors) = diskstats(&text(roots.proc.join("diskstats")));
+    let bytes = |d: &String| {
+        let io = sectors.get(d)?;
+        Some((
+            d.clone(),
+            io.read.saturating_add(io.write).saturating_mul(512),
+        ))
+    };
+    devices.iter().filter_map(bytes).collect()
+}
+
 fn io_stat(data: &str) -> Counters {
     data.lines()
         .filter_map(|line| {

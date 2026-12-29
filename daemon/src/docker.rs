@@ -298,6 +298,8 @@ pub enum Trouble {
     Gone,
     /// Docker answered, but not with a result.
     Failed(String),
+    /// The server or Docker had other work to do for so long that we gave up.
+    GaveWay(String),
     /// Docker did not answer. It may still be busy with the request, so do not add another one.
     Broken(String),
 }
@@ -325,12 +327,20 @@ fn safe_path(path: &str) -> bool {
 
 /// Paths added or modified in the layer.
 pub fn parse_changes(body: &[u8]) -> Result<Vec<String>, String> {
-    Ok(list(&json(body)?)?
-        .iter()
-        .filter(|v| matches!(v["Kind"].as_u64(), Some(0 | 1)))
-        .filter_map(|v| v["Path"].as_str())
-        .filter(|p| safe_path(p))
-        .map(str::to_owned)
+    // There can be half a million, for which general JSON values take hundreds of megabytes.
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Change {
+        path: String,
+        kind: u8,
+    }
+    let changes: Option<Vec<Change>> = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+    let added_or_modified = |c: &Change| c.kind <= 1 && safe_path(&c.path);
+    Ok(changes
+        .into_iter()
+        .flatten()
+        .filter(added_or_modified)
+        .map(|c| c.path)
         .collect())
 }
 
@@ -508,6 +518,8 @@ mod tests {
     fn layer_leaves_only() {
         let mut changes=parse_changes(br#"[{"Path":"/config","Kind":0},{"Path":"/config/transcodes","Kind":0},{"Path":"/config/transcodes/x","Kind":1},{"Path":"/../escape","Kind":1},{"Path":"/gone","Kind":2}]"#).unwrap();
         assert_eq!(changes.len(), 3);
+        assert_eq!(parse_changes(b"null"), Ok(vec![]));
+        assert!(parse_changes(br#"{"message":"x"}"#).is_err());
         changes.push("/config/transcodes/x".into());
         changes.push("/config/transcodes/y".into());
         let result = summarize_layer(&changes, &mut |_| Some(10));

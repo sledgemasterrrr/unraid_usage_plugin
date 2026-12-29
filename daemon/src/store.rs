@@ -88,7 +88,8 @@ impl Cache {
     }
 }
 
-/// Whether Usage Lens may start: "0", or a number that says why not. Only that one character ever
+/// Whether Usage Lens may start: "0", or a number that says why not; 4 is there only during heavy
+/// work, so whoever finds it knows that the last run ended in the middle of that. Only that one character ever
 /// changes, so an interrupted write cannot leave anything half-done. The service script removes
 /// the file when somebody switches Usage Lens on again.
 pub struct OffSwitch(File);
@@ -111,11 +112,11 @@ impl OffSwitch {
             }
             return Ok(Self(file));
         }
-        if let Some(reason @ b'1'..=b'3') = text.get(SWITCH_AT).copied() {
+        if let Some(reason @ b'1'..=b'4') = text.get(SWITCH_AT).copied() {
             text[SWITCH_AT] = b'0';
             if text == SWITCH {
                 return Err(io::Error::other(format!(
-                    "Usage Lens switched itself off ({}). Choose Yes in its settings to start it again",
+                    "Usage Lens is switched off ({}). Choose Yes in its settings to start it again",
                     char::from(reason)
                 )));
             }
@@ -338,13 +339,15 @@ mod tests {
             }
         }
         let switch = OffSwitch::open(&dir).unwrap();
-        switch.set(2).unwrap();
-        assert!(OffSwitch::open(&dir).is_err());
-        assert_eq!(read(), "Usage Lens off switch: 2\n");
+        for reason in 1..=4 {
+            switch.set(reason).unwrap();
+            assert!(OffSwitch::open(&dir).is_err());
+            assert_eq!(read(), format!("Usage Lens off switch: {reason}\n"));
+        }
         for foreign in [
             "Usage Lens off switch: 0\nand more",
             "Usage Lens off switch: 1\0",
-            "Usage Lens off switch: 4\n",
+            "Usage Lens off switch: 5\n",
             "Usage Lens off switch: 1",
             "hello",
         ] {

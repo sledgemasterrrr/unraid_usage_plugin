@@ -43,7 +43,7 @@ expected=$([[ $storage == btrfs ]] && echo btrfs || echo overlayfs)
 [[ $(docker info -f '{{.Driver}}') == "$expected" ]] || fail "Docker does not use $expected"
 docker pull -q python:3.13
 seq $count | xargs -P 4 -I{} docker run -d --name c{} python:3.13 sleep infinity >/dev/null
-docker exec c5 sh -c 'mkdir /download && head -c 260M /dev/urandom > /download/big.bin'
+docker exec c5 sh -c 'mkdir /download && head -c 260M /dev/urandom > /download/big.bin; mkdir -p /srv/a_folder_with_a_long_name && cd /srv/a_folder_with_a_long_name && seq 1 150000 | xargs touch'
 [[ $(docker ps -q | wc -l) == "$count" ]] || fail "not all containers run"
 dockerd=$(pidof dockerd)
 
@@ -59,7 +59,10 @@ empty_caches() { sync; echo 3 > /proc/sys/vm/drop_caches; sleep 3; }
 empty_caches; probe 60; alone=$load
 echo "without Usage Lens: Docker uses $alone/1000 of a core, slowest answer $worst ms"
 empty_caches
-"$bin" --data "$work/data" --socket "$sock" --emhttp "$work/emhttp" 2>"$work/log" & pid=$!
+# The same limits as rc.usagelens sets, so that this also shows that they are enough.
+group=/sys/fs/cgroup/usagelens.0123456789; mkdir $group
+echo "50000 100000" > $group/cpu.max; echo 536870912 > $group/memory.max; echo 24 > $group/pids.max; echo 1 > $group/memory.oom.group; echo 10 > $group/cpu.weight
+bash -c "echo \$\$ > $group/cgroup.procs || exit; ulimit -v 1048576; exec \"\$@\"" - "$bin" --data "$work/data" --socket "$sock" --emhttp "$work/emhttp" 2>"$work/log" & pid=$!
 for seconds in 60 690; do # sizes are due after 600 s
   own=$(ticks $pid); probe $seconds
   echo "$seconds s with Usage Lens: Docker uses $load/1000 of a core, slowest answer $worst ms; Usage Lens itself $((($(ticks $pid) - own) * 10 / seconds))/1000"
@@ -67,6 +70,7 @@ for seconds in 60 690; do # sizes are due after 600 s
   ((worst <= 2000)) || fail "Docker answered slowly"
   ((($(ticks $pid) - own) * 10 / seconds <= 50)) || fail "Usage Lens is too busy itself"
 done
+[[ $(ask 'GET /status' | jq .limited) == true ]] || fail "it runs without limits, so this does not show that they are enough"
 is "(.containers | length) == $count and .measured == 0 and .job == \"idle\" and .measure_error == null" || fail "wrong state after the start"
 is '[.containers[] | select(.layer_bytes != null)] == []' || fail "measured containers unasked"
 is '(.logs | length) > 0' || fail "the first sizes were not due yet, so this tested nothing"
@@ -77,7 +81,10 @@ echo "=== measuring on request: Docker keeps answering, the culprit is found, an
 ask 'POST /docker?start=1' >/dev/null
 probe 10
 echo "while measuring, the slowest answer took $worst ms, Docker used $load/1000 of a core; $(ask 'GET /docker' | jq -c '[.measured, .measuring]')"
-is '.measuring[0] > 0 or .measured > 0' || fail "does not measure"
+# The first one has 150,000 files, so it may take longer than that.
+for ((i = 0; i < 60; i++)); do is '.measuring[0] > 0 or .measured > 0' && break; sleep 1; done
+((i < 60)) || { ask 'GET /docker' | jq '{job, waiting, measuring, measure_error}'; cat /proc/loadavg; fail "does not measure"; }
+echo "the first container was done after $((10 + i)) s"
 ((worst <= 5000)) || fail "Docker answered slowly while measuring"
 if [[ $storage == btrfs ]]; then # with containerd it may be done already
   is '.job == "running"' || fail "nothing left to stop, so this would test nothing"
@@ -86,10 +93,24 @@ if [[ $storage == btrfs ]]; then # with containerd it may be done already
   is '.job == "idle" and .measured == 0 and ([.containers[] | select(.layer_bytes != null)] | length | . > 0 and . < 79)' || fail "did not stop, or lost what it knew"
   echo "stopped after $i s"
 fi
+
+echo "=== a slow Docker pauses a folder scan, long before the 90 s are over"
+before=$(ask 'GET /status' | jq '.scans.disk1.finished')
+kill -STOP "$dockerd"; sleep 20
+ask 'POST /scan' >/dev/null
+for ((i = 0; i < 20; i++)); do jq -e '.scan.waiting // "" | startswith("Docker")' >/dev/null <<<"$(ask 'GET /status')" && break; sleep 1; done
+kill -CONT "$dockerd"
+((i < 20)) || fail "a scan does not wait for a slow Docker"
+for ((i = 0; i < 60; i++)); do jq -e ".scans.disk1.finished > $before" >/dev/null <<<"$(ask 'GET /status')" && break; sleep 1; done
+((i < 60)) || fail "the scan did not go on"
+
 ask 'POST /docker?start=1' >/dev/null
 for ((i = 0; i < 1200; i++)); do is '.job == "idle" and .measured > 0' && break; sleep 1; done
 is '.job == "idle" and .measured > 0 and .measure_error == null and ([.containers[] | select(.layer_bytes == null)] == [])' || { ask 'GET /docker' | jq '{measuring, measure_error, offline}'; fail "did not finish"; }
 echo "all $count containers measured in $i s"
+grep -H . $group/{memory.peak,pids.peak,memory.events,cpu.stat} 2>/dev/null | grep -E 'peak|oom|max|throttled' || true
+is '[.layers[][] | select(.path == "/srv/a_folder_with_a_long_name" and .files == 150000)] | length == 1' || fail "did not look at all files of the large container"
+grep -qx "oom_kill 0" $group/memory.events || fail "too large for its memory limit"
 is '[.containers[] | select(.name == "c5") | .layer_bytes > 260000000] == [true]' || fail "missed the large container"
 is '[.layers[][] | select(.path == "/download" and .bytes > 260000000)] | length == 1' || fail "did not say where the data is"
 is '.usage.volumes != null' || fail "no volume sizes"
@@ -116,7 +137,7 @@ echo "=== Docker hangs in the middle of a measurement: Usage Lens ends by itself
 since=$(ask 'GET /summary' | jq .since) # so far only in memory: the first save is due after six hours
 [[ $since -gt 1700000000 && $since -lt $(($(date +%s) - 600)) ]] || fail "no history to lose: $since"
 ask 'POST /docker?start=1' >/dev/null
-for ((i = 0; i < 30; i++)); do is '.job == "running" and .measuring[0] > 0' && break; sleep 1; done
+for ((i = 0; i < 70; i++)); do is '.job == "running" and .measuring[0] > 0' && break; sleep 1; done
 is '.job == "running" and .measuring[0] > 0' || fail "not measuring, so this would test nothing"
 kill -STOP "$dockerd"; began=$SECONDS
 while kill -0 $pid 2>/dev/null && ((SECONDS - began < 135)); do sleep 1; done

@@ -158,3 +158,40 @@ Started: 2026-12-28
 - **Learnings for future iterations:**
   - A syntax check does not show that a page works. Whatever a user needs to recover must be run in a test.
 ---
+## 2026-12-29 - US-021, US-022, US-023, US-024 (more failsafes)
+- Codex audited what could still hurt a server; Claude chose. New: a control group with hard limits, a brake long before the 90 s, a note of heavy work that prevents a boot loop, and a 5 s limit for each request of a page.
+- Not done, on purpose: removing container measurements (only on request, now with a brake), PSI (off or missing in Unraid's kernels), io.weight (needs a scheduler Unraid does not use), another watchdog.
+- Files changed: rc.usagelens, off.php, api.php, usagelens.js, usagelens-tile.js, brake.rs, guard.rs, app.rs, store.rs, sys.rs, tests
+- **Learnings for future iterations:**
+  - Limits set from outside also hold for the bugs nobody has thought of. Prefer them to more code inside.
+  - A note that says "off" is also read while the daemon runs. Whoever shows it must know whether it is running.
+  - RAM file systems count for the control group of whoever wrote the file, so scans.bin is part of our 512 MB.
+---
+## 2026-12-29 - US-021 to US-024 (first review round)
+- Codex: HOLD, two blockers. Limits put on a control group that already existed could have ended other programs, and switching on the cpu controller would have changed how the kernel shares the processor between all others. Now: always a new group, only controllers that are on already, and the page says when there is no limit.
+- Not changed: when the daemon cannot be reached, the page still reads the reason from the flash drive.
+- Looking at the page showed that it stayed empty, because of a name missing from an import. No test ran usagelens.js; now one does.
+- **Learnings for future iterations:**
+  - A safeguard that runs as root needs the same suspicion as the thing it guards against: what does it change for others?
+  - `node --check` finds no missing names. Run the page in a test.
+---
+## 2026-12-29 - US-021 to US-024 (second review round)
+- Codex: HOLD, two blockers, both in how the control group was made. Now every start makes one with a random name (mktemp), so there is nothing to clear away, to wait for or to share.
+- Also: the wait for Docker's first container moved into the locked start; the brake asks the guard directly and stays on without fresh news; a stop beats a hang found at the same moment; the pages' last ungated request is gated.
+- Not changed: connecting to a Docker that does not accept connections (US-019). That wait ends when Docker accepts or goes away, and until then nothing heavy should run anyway.
+- **Learnings for future iterations:**
+  - A fixed name for something shared needs rules about owners, leftovers and races. A random name needs none.
+---
+## 2026-12-29 - US-021 to US-024 (third review round)
+- Codex: HOLD, all five findings accepted. The worst: a No chosen while the start with the array waited for Docker got lost. Settings are read again after the wait, and `apply` waits as long for the lock as `stop`.
+- **Learnings for future iterations:**
+  - Whatever was checked before a wait must be checked again after it.
+---
+## 2026-12-29 - US-021 to US-024 (fourth review round)
+- Codex: HOLD, two small findings, both accepted. The list of containers on the measuring connection is timed while it is under way and also if it fails; a Docker page whose turn is taken tries again after half a second.
+- **Learnings for future iterations:**
+  - Two timers with the same interval behind one gate can collide every time. The loser must try again soon, not one interval later.
+---
+## 2026-12-29 - US-022 (CI)
+- large-docker.sh failed now and then with containerd: since one container has 150,000 files, the first one can take longer than the 10 s the test allowed. Docker answered in 0.25 s meanwhile. The test now waits up to 70 s and says what the measurement waits for.
+---

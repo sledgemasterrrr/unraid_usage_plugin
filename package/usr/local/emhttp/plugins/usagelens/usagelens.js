@@ -1,6 +1,6 @@
 (function () {
   'use strict';
-  const { h, bytes, signed, count, when, ago, api, setOffsets, offsetAt, matchTheme, chart, legend } = window.UsageLens;
+  const { h, bytes, signed, count, when, ago, api, setOffsets, offsetAt, matchTheme, oneAtATime, chart, legend } = window.UsageLens;
   const root = document.getElementById('usagelens');
   if (!root) return;
   matchTheme(root);
@@ -53,14 +53,18 @@
     const scanNow = h('button', { type: 'button', disabled: !!scan.disk, title: 'Reads folder information from disks that are awake', onclick: () => act('/scan', {}) }, 'Scan now');
     head.replaceChildren(
       h('div', { class: 'ul-row ul-spread' },
-        h('span', { class: 'ul-tag ul-readonly', 'data-icon': '✓', title: 'The Linux kernel blocks this program from writing, renaming or deleting files. It checks this every time it starts.' }, 'Read-only, enforced by the kernel'),
+        h('div', { class: 'ul-row' },
+          h('span', { class: 'ul-tag ul-readonly', 'data-icon': '✓', title: 'The Linux kernel blocks this program from writing, renaming or deleting files. It checks this every time it starts.' }, 'Read-only, enforced by the kernel'),
+          status.limited
+            ? h('span', { class: 'ul-tag ul-readonly', 'data-icon': '✓', title: 'The Linux kernel does not let this program use more than this, whatever goes wrong inside it.' }, 'At most half a core and 512 MB')
+            : h('span', { class: 'ul-tag ul-warning', 'data-icon': '!', title: 'Linux can limit how much this program uses, but only once Docker has started a container. If one is running now, press Apply in the settings of Usage Lens. Without that limit it still has low priority and at most 1 GB of address space per process.' }, 'Not limited by the kernel')),
         h('div', { class: 'ul-row' }, h('span', { class: 'ul-muted ul-small' }, scanText), scanNow)),
       status.storage_error ? note('Unraid state could not be read: ', status.storage_error) : '',
       h('div', { class: 'ul-row ul-tabs', role: 'tablist' }, TABS.map(([id, name]) =>
         h('button', { type: 'button', role: 'tab', 'aria-selected': String(state.tab === id), onclick: () => go(id) }, name))));
   }
   async function act(route, params) {
-    try { await api(route, params, true); setTimeout(poll, 6000); } catch (e) { alert(e.message); }
+    try { await api(route, params, true); setTimeout(() => alone(poll), 6000); } catch (e) { alert(e.message); }
   }
   function rangeBar() {
     const row = h('div', { class: 'ul-row ul-end' }, RANGES.map(([id, name]) =>
@@ -215,6 +219,7 @@
       f.fix.length > 0 && h('div', {}, h('b', {}, 'How to fix it'), h('ol', {}, f.fix.map(e => h('li', {}, e)))),
       f.commands.map(c => h('div', {}, h('div', { class: 'ul-row ul-small', style: { marginBottom: '4px' } }, tag(c.risk, RISK[c.risk]), h('span', {}, c.what)), h('div', { class: 'ul-cmd' }, h('code', {}, c.text), copyButton(c.text)))));
   }
+  const alone = oneAtATime();
   let dockerTimer = 0, lastDocker = null;
   async function askDocker(params) {
     try {
@@ -226,9 +231,10 @@
   }
   const HEAVY = 'To measure a container, Docker looks through its files. If Docker keeps its data on btrfs or ZFS, it even compares all of them with the image. Usage Lens does one container at a time and rests in between, but Docker and the server can still be slow meanwhile. With many containers this can take an hour or more. You can stop at any time.\n\nMeasure now?';
   function waitForDocker(delay) {
-    dockerTimer = setTimeout(() => {
+    dockerTimer = setTimeout(async () => {
       if (state.tab !== 'docker') return;
-      if (document.hidden || !status) waitForDocker(delay); else refresh();
+      if (document.hidden || !status) waitForDocker(delay);
+      else if (!await alone(refresh)) waitForDocker(500); // soon, or another request may be in the way every time
     }, delay);
   }
   async function docker() {
@@ -248,7 +254,7 @@
     const parts = [['Images', u.layers_bytes], [known.length && missing ? `Container data (${known.length} of ${d.containers.length} measured)` : 'Container data', known.length ? sum(known, c => c.layer_bytes) : null], ['Volumes', u.volumes ? sum(u.volumes, v => v.bytes) : null], ['Logs', Object.keys(d.logs).length ? logs : null]].map(p => [p[0], p[1] ?? null]);
     const max = largest(parts.map(p => p[1]));
     return [
-      h('div', { class: 'ul-row ul-spread' }, h('span', { class: 'ul-muted' }, d.job === 'stopping' ? 'Stopping after this container…' : d.measuring ? `Measuring containers: ${d.measuring[0]} of ${d.measuring[1]} done` : d.job !== 'idle' ? 'Measuring starts…' : d.measured ? `Containers measured ${ago(d.measured, status.now)}` : 'Containers not measured yet'),
+      h('div', { class: 'ul-row ul-spread' }, h('span', { class: 'ul-muted' }, d.job === 'stopping' ? 'Stopping after this container…' : d.waiting || d.measuring ? (d.waiting ? `Paused for ${d.waiting}` : 'Measuring containers') + (d.measuring ? `: ${d.measuring[0]} of ${d.measuring[1]} done` : '') : d.job !== 'idle' ? 'Measuring starts…' : d.measured ? `Containers measured ${ago(d.measured, status.now)}` : 'Containers not measured yet'),
         d.job !== 'idle' ? h('button', { type: 'button', disabled: d.job === 'stopping', onclick: () => askDocker({ stop: 1 }) }, 'Stop') : h('button', { type: 'button', disabled: !!d.offline, onclick: () => confirm(HEAVY) && askDocker({ start: 1 }) }, 'Measure containers')),
       silent && note('This may be out of date: Usage Lens did not answer just now. Trying again. ', silent),
       d.offline && note(d.offline),
@@ -285,14 +291,17 @@
     }
   }
   const busy = () => document.hidden || root.contains(document.activeElement) && document.activeElement.matches('input, select, [tabindex]');
-  async function start() {
-    if (await poll()) await refresh();
-    let ticks = 0;
-    setInterval(async () => {
-      if (document.hidden) return;
-      const before = status, ok = await poll();
-      // Searching and reading are not interrupted by background updates.
-      if (ok && (!before || (++ticks % 6 === 0 && !busy() && ['overview', 'containers'].includes(state.tab)))) refresh();
+  function start() {
+    alone(async () => { if (await poll()) await refresh(); });
+    let ticks = 0, quiet = 0;
+    setInterval(() => {
+      if (document.hidden || quiet-- > 0) return;
+      alone(async () => {
+        const before = status, ok = await poll();
+        quiet = ok ? 0 : 2; // ask less often while there is no answer: the server may be in trouble
+        // Searching and reading are not interrupted by background updates.
+        if (ok && (!before || (++ticks % 6 === 0 && !busy() && ['overview', 'containers'].includes(state.tab)))) await refresh();
+      });
     }, 10000);
   }
   start();

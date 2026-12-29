@@ -6,6 +6,7 @@ DAEMON=/usr/local/sbin/usagelensd
 RUN=/var/run/usagelens
 PIDFILE=$RUN/usagelens.pid
 CONFIG=/boot/config/plugins/usagelens
+GROUPS_ROOT=/sys/fs/cgroup
 OFF=$CONFIG/off-switch.txt # the daemon notes here that it switched itself off
 
 # Everything below stays inside a real folder that belongs to root alone, and only replaces
@@ -50,12 +51,53 @@ running() {
   echo "$pid ${stat[19]}"
 }
 
+# Docker switches these on with its first container. We never do, because that changes how the
+# kernel divides the processor between everything else on the server.
+limits_exist() {
+  local on
+  on=" $(cat "$GROUPS_ROOT/cgroup.subtree_control" 2>/dev/null) "
+  [[ $on == *" cpu "* && $on == *" memory "* && $on == *" pids "* ]]
+}
+
+# Limits that the kernel enforces, whatever goes wrong inside. They cover the memory that the kernel
+# needs for our folder scans too. If we take too much, the kernel ends us and nobody else.
+limit() {
+  local group
+  limits_exist || return 1
+  # A new group with a name nobody else has: limits on a group of others could end their programs.
+  group=$(mktemp -d "$GROUPS_ROOT/usagelens.XXXXXXXXXX") || return 1
+  echo "50000 100000" >"$group/cpu.max" && # half of one core
+    echo 10 >"$group/cpu.weight" && # and little of that while others need it; 100 is normal
+    echo 24 >"$group/pids.max" &&
+    echo 536870912 >"$group/memory.max" &&
+    echo 1 >"$group/memory.oom.group" || return 1
+  [[ ! -f $group/memory.swap.max ]] || echo 0 >"$group/memory.swap.max"
+  echo "$1" >"$group/cgroup.procs"
+}
+
+# Prints the group that `limit` made for this process, if it is in one.
+group_of() {
+  local group
+  group=$(grep -xE '0::/usagelens\.[A-Za-z0-9]{10}' "/proc/$1/cgroup" 2>/dev/null) && echo "$GROUPS_ROOT/${group#0::/}"
+}
+
+# Becomes the daemon. Whatever is set here holds for its brokers too.
+launch() {
+  # Unraid removes empty groups, perhaps ours just before we enter it.
+  limit "$BASHPID" 2>/dev/null || limit "$BASHPID" || echo "running without the limits of a control group"
+  ulimit -c 0
+  ulimit -v 1048576 # 1 GB of address space for each process, also without control groups
+  renice -n 10 -p "$BASHPID" >/dev/null
+  echo 1000 >"/proc/$BASHPID/oom_score_adj" # when the server runs out of memory, we go first
+  exec setsid "$DAEMON"
+}
+
 disabled() { grep -q '^SERVICE="disable"' "$CONFIG/usagelens.cfg" 2>/dev/null; }
 
 # Exactly this line and its end, 25 bytes, nothing else.
 switched_off() {
   [[ -f $OFF && ! -L $OFF && $(stat -c '%s' "$OFF") == 25 && $(wc -l <"$OFF") == 1 ]] || return 1
-  [[ $(tr '\0' '?' <"$OFF") =~ ^"Usage Lens off switch: "[1-3]$ ]]
+  [[ $(tr '\0' '?' <"$OFF") =~ ^"Usage Lens off switch: "[1-4]$ ]]
 }
 
 # Somebody pressed Apply in the settings. If the page told them that Usage Lens is switched off, it
@@ -71,12 +113,23 @@ start() {
     echo "Usage Lens is disabled in its settings."
     return 0
   fi
-  if switched_off; then
-    echo "Usage Lens switched itself off. To start it again, open Settings > Usage Lens and choose Yes."
-    return 0
-  fi
   if [[ -n $(running) ]]; then
     echo "Usage Lens is already running."
+    return 0
+  fi
+  if switched_off; then
+    echo "Usage Lens switched itself off, or ended while it was measuring. To start it again, open Settings > Usage Lens and choose Yes."
+    return 0
+  fi
+  # When the array starts, Docker's first container is about to switch on the limits. Wait for that,
+  # but not long, because emhttp waits for us.
+  local i
+  for ((i = 0; i < 25; i++)); do
+    if [[ $1 != patient || ! -S /var/run/docker.sock ]] || limits_exist; then break; fi
+    sleep 0.2
+  done
+  if disabled; then # meanwhile
+    echo "Usage Lens is disabled in its settings."
     return 0
   fi
   if ! grep -q '^fsState="Started"' /var/local/emhttp/var.ini 2>/dev/null; then
@@ -91,7 +144,7 @@ start() {
   fi
   cd / || return 1
   local child
-  setsid "$DAEMON" </dev/null 9<&- > >(exec logger -t usagelens >/dev/null 2>&1 9<&-) 2>&1 &
+  launch </dev/null 9<&- > >(exec logger -t usagelens >/dev/null 2>&1 9<&-) 2>&1 &
   child=$!
   if ! echo "$child" >"$PIDFILE"; then
     kill -KILL "$child"
@@ -99,7 +152,6 @@ start() {
     return 1
   fi
   # Give up the lock only when it is certain whether a daemon exists, or a stop would miss it.
-  local i
   for ((i = 0; i < 10; i++)); do
     sleep 0.2
     if ((i >= 2)) && [[ -n $(running) ]]; then break; fi
@@ -122,18 +174,21 @@ start() {
 }
 
 stop() {
-  local id signal i tries=20 # 4 seconds to save the history
+  local id group signal i tries=20 # 4 seconds to save the history
   id=$(running)
   if [[ -z $id ]]; then
     echo "Usage Lens is not running."
     return 0
   fi
+  group=$(group_of "${id% *}")
   # KILL is safe: it only ever reads, and its history survives an interrupted save.
   for signal in TERM KILL; do
     [[ $(running) == "$id" ]] && kill -"$signal" "${id% *}" 2>/dev/null
     for ((i = 0; i < tries; i++)); do
       if [[ $(running) != "$id" ]]; then
         clean_up
+        # Our brokers end a moment later. If it is too early now, Unraid removes the empty group.
+        [[ -z $group ]] || rmdir "$group" 2>/dev/null
         echo "Usage Lens stopped."
         return 0
       fi
@@ -167,16 +222,16 @@ for fd in "/proc/$$/fd/"*; do
 done
 private_folder || exit 1
 # One at a time: a stop must never overtake a start. The lock is on the folder itself, so
-# there is no lock file. A restart holds it for about 9 seconds at most, so a stop waits longer than that.
+# there is no lock file. A restart holds it for about 9 seconds at most, and a start for 8, so these wait longer than that.
 exec 9<"$RUN"
 patience=3
-[[ $1 == stop ]] && patience=11
+[[ $1 == stop || $1 == apply ]] && patience=11 # what somebody just decided must not get lost
 if ! flock -w "$patience" 9; then
   if [[ $1 == stop ]]; then stop_without_lock; else echo "Another start or stop is still busy."; fi
   exit 1
 fi
 case "$1" in
-  start) start ;;
+  start) start patient ;;
   stop) stop ;;
   restart) stop && start ;;
   apply) apply "${2:-}" ;;

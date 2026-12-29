@@ -1,6 +1,6 @@
 (function () {
   'use strict';
-  const { h, bytes, signed, api, matchTheme } = window.UsageLens;
+  const { h, bytes, signed, api, matchTheme, oneAtATime } = window.UsageLens;
   const root = document.getElementById('usagelens-tile');
   if (!root) return;
   matchTheme(root);
@@ -31,6 +31,7 @@
     } catch (e) { main.replaceChildren(h('p', { class: 'ul-muted', style: { padding: '6px 8px' } }, e.off ? e.message : 'Not running. Usage Lens starts with the array.')); }
   }
   root.replaceChildren(main, h('div', { class: 'ul-row', style: { padding: '2px 8px' } }, h('span', { class: 'ul-muted ul-small' }, 'Other days'), from, to), custom);
-  refresh();
-  setInterval(() => { if (!document.hidden) refresh(); }, 60000);
+  const alone = oneAtATime();
+  alone(refresh);
+  setInterval(() => { if (!document.hidden) alone(refresh); }, 60000);
 })();

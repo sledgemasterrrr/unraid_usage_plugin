@@ -226,6 +226,7 @@ for trap in link hardlink folder text numbers blank; do
   [[ $(planted) == "$planted" ]] || fail "changed or removed a planted $trap"
   rm -r /var/run/usagelens
 done
+controllers=$(cat /sys/fs/cgroup/cgroup.subtree_control)
 exec 7</mnt/disk1
 for _ in 1 2 3 4; do "$rc" start & done; wait
 [[ $(pgrep -xc usagelensd) == 3 ]] || fail "expected one daemon and two brokers"
@@ -234,6 +235,59 @@ exec 7<&-
 # Processes end while we look, so only the output counts, not the exit code of find.
 held() { local found; found=$(find /proc/[0-9]*/fd -lname '/mnt/disk1' 2>/dev/null || true); [[ -n $found ]] && echo "$found"; }
 ends_within 5 held || fail "a disk is kept busy by $(held)"
+step "limits: whatever goes wrong in Usage Lens, the kernel holds it back"
+group=$(echo /sys/fs/cgroup/usagelens.*); [[ -d $group ]] || fail "not exactly one group: $group"
+own=/var/run/usagelens/usagelens.sock
+mapfile -t ours < <(pgrep -x usagelensd | sort -n)
+[[ $(sort -n "$group/cgroup.procs") == "$(printf '%s\n' "${ours[@]}")" ]] || fail "not exactly our three processes are limited: $(cat "$group/cgroup.procs")"
+for p in "${ours[@]}"; do
+  [[ $(cat "/proc/$p/oom_score_adj") == 1000 ]] || fail "others would go first when memory runs out"
+  [[ $(ps -o ni= -p "$p") -ge 10 ]] || fail "$p has normal priority"
+  grep -Eq '^Max core file size +0 ' "/proc/$p/limits" || fail "$p may leave a core file"
+  grep -Eq '^Max address space +1073741824 ' "/proc/$p/limits" || fail "$p has no memory limit of its own"
+done
+[[ $(cat /sys/fs/cgroup/cgroup.subtree_control) == "$controllers" ]] || fail "changed the server's own groups"
+[[ $(printf 'GET /status\n' | timeout 20 socat -t20 - "UNIX-CONNECT:$own" | jq .limited) == true ]] || fail "does not know that it is limited"
+grep -H . "$group"/{cpu.max,cpu.weight,memory.max,memory.swap.max,memory.oom.group,pids.max,memory.current,pids.current}
+used() { awk '/^usage_usec/{print $2}' "$group/cpu.stat"; }
+before=$(used); bash -c "echo \$\$ > $group/cgroup.procs || exit 1; exec timeout 6 sh -c 'while :; do :; done'" || true
+used=$((($(used) - before) / 1000)); echo "a runaway loop got $used ms of processor time in 6 s"
+((used > 1500 && used < 3600)) || fail "the processor limit does not work"
+# Something in our group takes all the memory it can get. The kernel ends the whole group.
+others=$(docker ps -q | sort)
+code=0; bash -c "echo \$\$ > $group/cgroup.procs || exit 1; exec tail /dev/zero" || code=$?
+((code == 137)) || fail "the memory limit does not work: $code"
+ends_within 5 pgrep -x usagelensd || fail "only a part of Usage Lens was ended"
+[[ $(docker ps -q | sort) == "$others" ]] || fail "something else was ended too"
+# What is left of the old group, or anything else of that name, is none of our business.
+sleep 300 & other=$!
+echo max > "$group/memory.max"; echo $other > "$group/cgroup.procs"; mkdir /sys/fs/cgroup/usagelens
+for verb in start restart; do
+  "$rc" $verb || fail "$verb fails because of other groups"
+  [[ $(cat "$group/cgroup.procs") == "$other" && $(cat "$group/memory.max") == max && -d /sys/fs/cgroup/usagelens ]] || fail "touched a group of others"
+  [[ $(printf 'GET /status\n' | timeout 20 socat -t20 - "UNIX-CONNECT:$own" | jq .limited) == true ]] || fail "not limited after $verb"
+done
+"$rc" stop; kill $other; wait $other || true
+# The array starts before Docker's first container, and meanwhile somebody chooses No.
+[[ -S /var/run/docker.sock ]] || fail "no Docker to wait for, so this would test nothing"
+mkdir "$work/early"; mount --bind "$work/early" /sys/fs/cgroup
+"$rc" start & start=$!
+sleep 1; echo 'SERVICE="disable"' > /boot/config/plugins/usagelens/usagelens.cfg
+"$rc" apply "" || fail "No got lost"
+wait $start || fail "bad exit code"; umount /sys/fs/cgroup
+! pgrep -x usagelensd || fail "started although somebody had chosen No"
+rm /boot/config/plugins/usagelens/usagelens.cfg
+rmdir "$group" /sys/fs/cgroup/usagelens
+sleep 1; for g in /sys/fs/cgroup/usagelens.*; do [[ ! -d $g ]] || rmdir "$g"; done
+# A kernel without these control groups: it starts all the same.
+mkdir "$work/noctl"; mount --bind "$work/noctl" /sys/fs/cgroup
+"$rc" start || fail "does not start without control groups"
+umount /sys/fs/cgroup
+[[ $(pgrep -xc usagelensd) == 3 ]] || fail "expected one daemon and two brokers"
+! grep -q usagelens "/proc/$(cat /var/run/usagelens/usagelens.pid)/cgroup" || fail "it was limited after all, so this tested nothing"
+[[ $(printf 'GET /status\n' | timeout 20 socat -t20 - "UNIX-CONNECT:$own" | jq .limited) == false ]] || fail "claims limits it does not have"
+
+step "service script: stopping during a restart, a late start and a stuck lock"
 "$rc" status; "$rc" restart
 [[ $(pgrep -xc usagelensd) == 3 ]] || fail "restart left something behind"
 # The array stops while a restart hangs on a daemon that does not react.
@@ -285,7 +339,33 @@ echo 'SERVICE="enable"' > $cfg; "$rc" apply ""
 "$rc" apply "$(stat -c %Y $off)"
 [[ $(pgrep -xc usagelensd) == 3 && $(cat $off) == "Usage Lens off switch: 0" ]] || fail "could not be switched on again"
 "$rc" stop
-for foreign in 'Usage Lens off switch: 1 or not\n' 'Usage Lens off switch: 1\0' 'Usage Lens off switch: 4\n' 'hello\n'; do
+
+step "killed while it scans, it stays off; killed at rest or stopped while it scans, it starts again"
+# Many folders, and rests between them, so that there is time to end it half-way.
+mkdir -p /mnt/disk1/many; (cd /mnt/disk1/many; seq 1 60000 | xargs mkdir)
+printf 'SERVICE="enable"\nSCAN="manual"\nSCAN_SPEED="gentle"\n' > $cfg
+daemon() { cat /var/run/usagelens/usagelens.pid; }
+local_ask() { printf '%s\n' "$1" | timeout 20 socat -t20 - UNIX-CONNECT:/var/run/usagelens/usagelens.sock; }
+scanning() {
+  sleep 2; local_ask 'POST /scan' >/dev/null
+  for ((i = 0; i < 200; i++)); do
+    [[ $(local_ask 'GET /status' | jq -r '.scan.disk // ""') == disk1 && $(cat $off) == *4 ]] && return
+    sleep 0.1
+  done
+  fail "no scan to interrupt, so this would test nothing: $(cat $off)"
+}
+"$rc" start; scanning
+"$rc" stop; [[ $(cat $off) == *0 ]] || fail "a normal stop during a scan looks like a crash"
+"$rc" start; sleep 2; kill -KILL "$(daemon)"
+ends_within 5 pgrep -x usagelensd; [[ $(cat $off) == *0 ]] || fail "at rest, but noted work"
+"$rc" start; scanning; kill -KILL "$(daemon)"; ends_within 5 pgrep -x usagelensd
+"$rc" start | tee "$work/verb"; grep -q "while it was measuring" "$work/verb" || fail "does not say why nothing starts"
+! pgrep -x usagelensd || fail "started again after a crash during a scan"
+"$rc" apply "$(stat -c %Y $off)"
+[[ $(pgrep -xc usagelensd) == 3 && $(cat $off) == *0 ]] || fail "could not be switched on again"
+"$rc" stop; rm -r /mnt/disk1/many
+
+for foreign in 'Usage Lens off switch: 1 or not\n' 'Usage Lens off switch: 1\0' 'Usage Lens off switch: 5\n' 'hello\n'; do
   # shellcheck disable=SC2059 # it is a format
   printf "$foreign" > $off; before=$(sha256sum $off)
   ! "$rc" apply "$(stat -c %Y $off)" || fail "started with a file that is not ours"

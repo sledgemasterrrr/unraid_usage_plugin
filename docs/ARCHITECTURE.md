@@ -53,6 +53,26 @@ No async runtime, no database, no C dependencies. Static musl binary.
 Lifetime = array lifetime. Started by the `started` event, stopped by `stopping_svcs`
 before disks unmount, so an open directory can never block an array stop. SIGKILL is safe.
 
+Limits from outside: before the service script becomes the daemon, it enters a control group of its own,
+`/sys/fs/cgroup/usagelens.<random>`: half a core, 512 MB (including the kernel's caches for our folder walks), 24
+threads. If memory runs out there, the kernel ends the whole group and nothing else. The
+script never switches on a controller for that, because it would change how the kernel divides the
+processor between all other groups. Docker does so with its first container, and a start with the array waits up to 5 s
+for that. The group is always a new one with a random name: limits on a group that exists could end programs of others. The script also lowers its priority, makes itself the first victim when the server
+runs out of memory, and limits the address space of each process, which works without control groups too.
+The page claims the limits only if the daemon finds itself in that group with these values. None of this limits Docker.
+
+Brake (`brake.rs`): folder scans and container measurements pause while nobody could look at the server for 15 s, while Docker takes 3 s to answer (asked
+every 15 s), more than 1.5 processes per processor want to run, or less than 512 MB of memory is free. A scan
+also pauses while more than 10 MB/s go to or from the spinning disk it reads: our own reading is slower
+than that, and while we pause, all of it is others'. A measurement that waits for 5 minutes ends. Pressure
+stall information would be better than the load, but Unraid's kernels have it switched off or left out.
+
+Note of heavy work: the one character in `off-switch.txt` is 4 while we scan or measure. If the server or the
+daemon ends meanwhile, it is still there at the next start, and we stay off like after a hang. A normal stop
+clears it first of all. That makes a boot loop impossible, at the price of a false alarm after a power cut
+in the middle of a scan. Heavy work does not begin if the note cannot be written.
+
 Guard (`guard.rs`): Docker is asked for its containers every 15 s over a connection of its own, because
 measuring one container may rightly take minutes. If an answer takes 90 s, or our main loop does not come
 round for that long, or we do not get to run at all, the daemon notes the reason in `off-switch.txt`, saves
