@@ -1,9 +1,14 @@
+pub mod api;
+pub mod app;
 pub mod broker;
+pub mod config;
 pub mod diagnose;
 pub mod docker;
 pub mod history;
+pub mod library;
 pub mod model;
 pub mod sandbox;
+pub mod scan;
 pub mod store;
 pub mod sys;
 pub mod telemetry;

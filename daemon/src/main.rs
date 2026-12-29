@@ -1,2 +1,79 @@
-#[cfg(not(target_os="linux"))] fn main(){} 
-#[cfg(target_os="linux")] fn main(){ println!("{:?}", usagelensd::sandbox::lock_down(None)); }
+//! Start-up order matters: open what we need, give up all power, then start working.
+
+use std::os::unix::net::UnixListener;
+use std::path::PathBuf;
+use usagelensd::api;
+use usagelensd::app::App;
+use usagelensd::broker::{self, Client};
+use usagelensd::config::Config;
+use usagelensd::history::History;
+use usagelensd::model::Roots;
+use usagelensd::sandbox::{lock_down, Role};
+use usagelensd::store::Store;
+use usagelensd::sys;
+
+const USAGE: &str = "usage: usagelensd [--data DIR] [--socket PATH] [--emhttp DIR] [--check]";
+
+struct Args {
+    data: PathBuf,
+    socket: PathBuf,
+    roots: Roots,
+    /// Only test that the kernel supports the lock-down, then exit.
+    check: bool,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut args = Args {
+        data: "/boot/config/plugins/usagelens".into(),
+        socket: "/var/run/usagelens/usagelens.sock".into(),
+        roots: Roots::default(),
+        check: false,
+    };
+    let mut list = std::env::args().skip(1);
+    while let Some(arg) = list.next() {
+        let mut value = || list.next().map(PathBuf::from).ok_or(USAGE);
+        match arg.as_str() {
+            "--data" => args.data = value()?,
+            "--socket" => args.socket = value()?,
+            "--emhttp" => args.roots.emhttp = value()?,
+            "--check" => args.check = true,
+            _ => return Err(USAGE.into()),
+        }
+    }
+    Ok(args)
+}
+
+fn run() -> Result<(), String> {
+    let args = parse_args()?;
+    if args.check {
+        return lock_down(Role::Main { inspect_processes: true });
+    }
+    let text = std::fs::read_to_string(args.data.join("usagelens.cfg")).unwrap_or_default();
+    let config = Config::parse(&text);
+
+    // Still single-threaded and root. The broker gets none of the files opened below.
+    let docker = sys::fork_with(broker::serve).map_err(|e| format!("starting broker: {e}"))?;
+    let mut store = Store::open(&args.data).map_err(|e| format!("opening history in {}: {e}", args.data.display()))?;
+    let listener = UnixListener::bind(&args.socket).map_err(|e| format!("binding {}: {e}", args.socket.display()))?;
+    lock_down(Role::Main { inspect_processes: config.estimate_shares })?;
+
+    sys::catch_stop_signals();
+    let history = store.load().and_then(|b| History::decode(&b)).filter(History::is_consistent);
+    let app = App::new(config, args.roots, history.unwrap_or_default());
+    eprintln!("running read-only; the kernel now refuses any change to files");
+    std::thread::scope(|threads| {
+        threads.spawn(|| api::serve(&app, &listener));
+        threads.spawn(|| app.run_scanner());
+        threads.spawn(|| app.run_docker(Client::new(docker)));
+        app.run_sampler(store);
+        // Other threads may be waiting on a disk or a socket; they hold nothing worth saving.
+        std::process::exit(0)
+    })
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("not starting: {e}");
+        std::process::exit(1);
+    }
+}
