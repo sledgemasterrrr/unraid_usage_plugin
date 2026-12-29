@@ -104,7 +104,8 @@ done
 [[ $(awk '/^CapEff:/{print $2}' "/proc/$broker/status") == 0000000000000000 ]] || fail "broker has capabilities"
 for t in "/proc/$pid/task/"*; do grep -q '^Seccomp:.*2' "$t/status" || fail "thread without seccomp"; done
 
-if ls -l "/proc/$pid/fd" "/proc/$broker/fd" | grep /mnt/; then fail "kept a file it was handed"; fi
+kept=$(find "/proc/$pid/fd" "/proc/$broker/fd" -lname '/mnt/*')
+[[ -z $kept ]] || fail "kept a file it was handed: $kept"
 ls -l "/proc/$pid/fd" "/proc/$broker/fd"
 
 step "folder scan and search"
