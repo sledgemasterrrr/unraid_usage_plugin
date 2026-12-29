@@ -36,6 +36,7 @@ mkdir -p /mnt/disk1/media/tv /mnt/cache/appdata/app "/mnt/disk1/we ird"
 btrfs -q subvolume create /mnt/cache/domains
 fallocate -l 300M /mnt/disk1/media/tv/show.mkv
 fallocate -l 150M /mnt/cache/domains/vm.img
+head -c 1M /dev/urandom > /mnt/disk1/media/real.bin
 truncate -s 20G /mnt/disk1/media/sparse.img
 printf 'x' > "/mnt/disk1/we ird/<img src=x onerror=alert(1)>.txt"
 printf 'x' > "$(printf '/mnt/disk1/media/bad\xff\nname')"
@@ -147,6 +148,10 @@ step "searching and measuring read nothing from the disks"
 # With empty caches, anything the daemon looked up on a disk would show here.
 sectors_read() { awk '{print $3}' "/sys/block/$(loop_of /mnt/disk1)/stat" "/sys/block/$(loop_of /mnt/cache)/stat" | paste -sd ' '; }
 sync; echo 3 > /proc/sys/vm/drop_caches; sleep 1
+reads_idle=$(sectors_read)
+dd if=/mnt/disk1/media/real.bin of=/dev/null bs=1M iflag=direct status=none # the counter must move
+[[ $(sectors_read) != "$reads_idle" ]] || fail "the sector counters do not work, so this would test nothing"
+echo 3 > /proc/sys/vm/drop_caches
 reads_before=$(sectors_read)
 for ((i = 0; i < 20; i++)); do
   for r in "/files?min=$((i * 10000000))" '/files?text=show' '/tree?path=media' /summary '/report?range=year' /docker /status; do
@@ -195,18 +200,20 @@ ln -s "$work/elsewhere" /var/run/usagelens
 ! "$rc" start || fail "followed a planted link"
 [[ $(stat -c %a "$work/elsewhere") == 755 && $(cat "$work/elsewhere/usagelens.pid") == keep ]] || fail "changed the link target"
 rm /var/run/usagelens
-for trap in link hardlink folder text; do
+for trap in link hardlink folder text numbers blank; do
   mkdir -m 700 /var/run/usagelens; echo precious > "$work/precious"
   case $trap in
     link) ln -s "$work/precious" /var/run/usagelens/usagelens.pid; ln -s "$work/precious" /var/run/usagelens/lock ;;
     hardlink) echo precious > /var/run/precious; ln /var/run/precious /var/run/usagelens/lock; mkdir /var/run/usagelens/usagelens.pid ;;
     folder) mkdir /var/run/usagelens/usagelens.pid ;;
     text) echo notes > /var/run/usagelens/usagelens.pid ;;
+    numbers) printf '123\n456\n' > /var/run/usagelens/usagelens.pid ;;
+    blank) printf '\n\n' > /var/run/usagelens/usagelens.pid ;;
   esac
   ! "$rc" start || fail "started over a planted $trap"
   ! pgrep -x usagelensd || fail "left a process behind"
   [[ $(cat "$work/precious") == precious && $(cat /var/run/precious 2>/dev/null || echo precious) == precious ]] || fail "changed the target of a $trap"
-  [[ $trap != text || $(cat /var/run/usagelens/usagelens.pid) == notes ]] || fail "replaced a file that is not ours"
+  case $trap in text | numbers | blank) [[ -s /var/run/usagelens/usagelens.pid ]] || fail "removed a file that is not ours" ;; esac
   rm -r /var/run/usagelens
 done
 exec 7</mnt/disk1
@@ -214,19 +221,42 @@ for _ in 1 2 3 4; do "$rc" start & done; wait
 [[ $(pgrep -xc usagelensd) == 2 ]] || fail "expected one daemon and one broker"
 exec 7<&-
 # A scan may have the disk open for a moment; a descriptor we were handed would stay.
-held() { find /proc/[0-9]*/fd -lname '/mnt/disk1' 2>/dev/null | grep .; }
+# Processes end while we look, so only the output counts, not the exit code of find.
+held() { local found; found=$(find /proc/[0-9]*/fd -lname '/mnt/disk1' 2>/dev/null || true); [[ -n $found ]] && echo "$found"; }
 ends_within 5 held || fail "a disk is kept busy by $(held)"
 "$rc" status; "$rc" restart
 [[ $(pgrep -xc usagelensd) == 2 ]] || fail "restart left something behind"
 # The array stops while a restart hangs on a daemon that does not react.
 kill -STOP "$(cat /var/run/usagelens/usagelens.pid)"
-"$rc" restart & sleep 0.5
-time "$rc" stop || fail "stop gave up during a restart"
-wait
+old=$(cat /var/run/usagelens/usagelens.pid)
+"$rc" restart > "$work/restart" & restart=$!
+sleep 0.5
+began=$SECONDS
+"$rc" stop || fail "stop gave up during a restart"
+((SECONDS - began <= 20)) || fail "stop took $((SECONDS - began)) s during a restart"
+wait $restart || fail "the restart did not work, so this tested nothing"
+grep -q started "$work/restart" || fail "the restart started nothing"
+[[ ! -d /proc/$old ]] || fail "the old daemon is still there"
 ends_within 2 pgrep -x usagelensd || fail "a stop during a restart left a daemon behind"
 [[ ! -e /var/run/usagelens/usagelens.pid && ! -e /var/run/usagelens/usagelens.sock ]] || fail "leftovers after stop"
+# A machine so busy that the daemon appears late: start must not leave it to surprise a later stop.
+mkdir "$work/slow"
+printf '#!/bin/sh\nsleep 4\nexec %s "$@"\n' "$(command -v setsid)" > "$work/slow/setsid"; chmod 755 "$work/slow/setsid"
+! PATH="$work/slow:$PATH" "$rc" start || fail "claimed a start that had not happened"
+"$rc" stop; sleep 4
+! pgrep -x usagelensd || fail "a daemon appeared after stop"
+# Somebody holds the lock for ever: stop still ends the daemon, but does not claim success.
 "$rc" start
-time "$rc" stop
+flock /var/run/usagelens sleep 30 & holder=$!
+sleep 0.5; began=$SECONDS
+! "$rc" stop || fail "claimed success without the lock"
+((SECONDS - began <= 20)) || fail "stop without the lock took $((SECONDS - began)) s"
+[[ -e /var/run/usagelens/usagelens.pid ]] || fail "removed files without the lock"
+ends_within 2 pgrep -x usagelensd || fail "still running after a stop without the lock"
+pkill -P $holder || true; wait $holder || true
+"$rc" start
+began=$SECONDS; "$rc" stop
+((SECONDS - began <= 12)) || fail "stop took $((SECONDS - began)) s"
 ends_within 2 pgrep -x usagelensd || fail "still running after stop"
 echo hello > /boot/config/plugins/usagelens/history-a.bin
 ! "$rc" start || fail "started on top of a file that is not ours"

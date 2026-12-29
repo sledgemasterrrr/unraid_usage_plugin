@@ -13,7 +13,7 @@ const DAY: i64 = 86_400;
 /// Two days of 5-minute points, 40 days of hours, 5 years of days.
 const KEEP: [usize; 3] = [576, 960, 1830];
 /// Smaller wobbles are filesystem bookkeeping, not user data. They are carried over, not lost.
-const NOISE: u64 = 4 << 20;
+pub(crate) const NOISE: u64 = 4 << 20;
 const MAX_FOLDERS_PER_DAY: usize = 300;
 
 /// Index into `History::names`.
@@ -85,8 +85,11 @@ struct FolderDay {
     start: Time,
     /// A folder that is not listed was smaller than this. It was not necessarily empty.
     floor: u64,
-    /// Identifies what the scan left out. Days with different rules cannot be compared.
+    /// Identifies the disks scanned and what was left out. Days that differ cannot be compared.
     rules: u32,
+    /// How many bytes came or went while the disks were scanned one after the other. A folder
+    /// that moved in between is counted twice or not at all, so sizes can be off by this much.
+    uncertain: u64,
     bytes: Vec<(NameId, u64)>,
 }
 
@@ -176,9 +179,12 @@ impl History {
         self.names.get(id as usize).map_or("?", String::as_str)
     }
 
+    /// Pretend the folder sizes were recorded this much earlier.
     #[cfg(test)]
-    pub fn folder_days(&self) -> usize {
-        self.folders.len()
+    pub fn age_folders(&mut self, seconds: i64) {
+        for day in &mut self.folders {
+            day.start -= seconds;
+        }
     }
 
     /// Start of the newest point, or 0.
@@ -295,8 +301,8 @@ impl History {
         });
     }
 
-    /// Store folder sizes for today, replacing an earlier scan of the same day. The caller
-    /// leaves out folders smaller than `floor`.
+    /// Store folder sizes for today, replacing an earlier scan of the same day unless that one
+    /// was clearly more certain. The caller leaves out folders smaller than `floor`.
     pub fn record_folders(
         &mut self,
         at: Time,
@@ -304,13 +310,19 @@ impl History {
         mut folders: Vec<(String, u64)>,
         mut floor: u64,
         rules: u32,
+        uncertain: u64,
     ) {
+        let start = bucket_start(2, at, offset_at);
+        let better =
+            |d: &FolderDay| d.start == start && d.rules == rules && d.uncertain < uncertain;
+        if uncertain > floor && self.folders.back().is_some_and(better) {
+            return;
+        }
         folders.sort_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
         if let Some((_, largest_left_out)) = folders.get(MAX_FOLDERS_PER_DAY) {
             floor = floor.max(largest_left_out + 1);
         }
         folders.truncate(MAX_FOLDERS_PER_DAY);
-        let start = bucket_start(2, at, offset_at);
         let bytes = folders
             .iter()
             .map(|(name, b)| (self.name_id(name), *b))
@@ -322,6 +334,7 @@ impl History {
             start,
             floor,
             rules,
+            uncertain,
             bytes,
         });
         while self.folders.len() > KEEP[2] {
@@ -469,6 +482,8 @@ pub struct Growth {
     pub rows: Vec<(String, Option<u64>, i64)>,
     /// Folders below this size are not listed.
     pub floor: u64,
+    /// Smaller changes are left out, because files came and went during the scans.
+    pub smallest: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -619,6 +634,8 @@ impl History {
         if first.start >= last.start || first.rules != last.rules {
             return None;
         }
+        // Show a change only if it is far larger than what may be an effect of timing.
+        let smallest = NOISE.max(4 * (first.uncertain + last.uncertain));
         let old: BTreeMap<_, _> = first.bytes.iter().copied().collect();
         let new: BTreeMap<_, _> = last.bytes.iter().copied().collect();
         let mut rows: Vec<_> = old
@@ -634,7 +651,7 @@ impl History {
                 };
                 Some((self.name(*id).to_owned(), now, delta))
             })
-            .filter(|(_, _, delta)| delta.unsigned_abs() >= NOISE)
+            .filter(|(_, _, delta)| delta.unsigned_abs() >= smallest)
             .collect();
         rows.sort_by_key(|(_, _, delta)| std::cmp::Reverse(delta.unsigned_abs()));
         Some(Growth {
@@ -642,6 +659,7 @@ impl History {
             to: last.start,
             rows,
             floor: last.floor,
+            smallest,
         })
     }
 }
@@ -879,6 +897,7 @@ mod tests {
             vec![("media".into(), 10 * GB), ("gone".into(), 3 * GB)],
             GB,
             0,
+            0,
         );
         assert!(h.folder_growth(all()).is_none());
         h.record_folders(
@@ -886,6 +905,7 @@ mod tests {
             UTC,
             vec![("media".into(), 14 * GB), ("new".into(), 2 * GB)],
             GB,
+            0,
             0,
         );
         let rows = h.folder_growth(all()).unwrap().rows;
@@ -901,9 +921,9 @@ mod tests {
         let mut folders: Vec<_> = (0..MAX_FOLDERS_PER_DAY)
             .map(|i| (format!("f{i}"), 10 * GB))
             .collect();
-        h.record_folders(T0 - DAY, UTC, folders.clone(), GB, 0);
+        h.record_folders(T0 - DAY, UTC, folders.clone(), GB, 0, 0);
         folders.push(("huge".into(), 500 * GB));
-        h.record_folders(T0, UTC, folders, GB, 0);
+        h.record_folders(T0, UTC, folders, GB, 0, 0);
         let rows = h.folder_growth(all()).unwrap().rows;
         assert_eq!(rows.len(), 1);
         assert_eq!((rows[0].0.as_str(), rows[0].1), ("huge", Some(500 * GB)));
@@ -997,8 +1017,8 @@ mod tests {
     #[test]
     fn folders_are_not_compared_across_different_exclusions() {
         let mut h = History::default();
-        h.record_folders(T0 - DAY, UTC, vec![("a".into(), 9 * GB)], GB, 1);
-        h.record_folders(T0, UTC, vec![], GB, 2);
+        h.record_folders(T0 - DAY, UTC, vec![("a".into(), 9 * GB)], GB, 1, 0);
+        h.record_folders(T0, UTC, vec![], GB, 2, 0);
         assert!(h.folder_growth(all()).is_none());
     }
 

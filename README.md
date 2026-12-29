@@ -8,6 +8,7 @@
   <img src="https://img.shields.io/github/languages/top/sledgemasterrrr/unraid_usage_plugin?logo=rust&color=f47230" alt="Main language: Rust">
   <img src="https://img.shields.io/badge/Unraid-6.12%2B-f15a2c" alt="Unraid 6.12 or newer">
   <img src="https://img.shields.io/badge/access-read--only-0aac23" alt="Read-only">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-338ced" alt="License: MIT"></a>
 </p>
 
 Usage Lens is an Unraid plugin that shows what is using your storage, which containers read and write the most, and which ones save files in the wrong place. It suggests fixes, but it cannot change or delete your files.
@@ -115,3 +116,7 @@ Every change is tested automatically: unit tests, the lock on a real Linux kerne
 ```
 
 You need Rust with the `x86_64-unknown-linux-musl` target. The design is explained in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), and how work is done in [AGENTS.md](AGENTS.md).
+
+## License
+
+[MIT](LICENSE): use, change and share it freely, as long as you keep the copyright notice.

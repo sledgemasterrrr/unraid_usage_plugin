@@ -137,6 +137,8 @@
         "Nothing in /var/run/usagelens is removed without holding the lock",
         "A stop that cannot get the lock ends whatever daemon is running, also one that a restart starts meanwhile, or reports failure",
         "Integration test: a stop during a slow restart leaves no daemon",
+        "Start gives up its lock only when the daemon is confirmed running or its process is gone; tested with a daemon that appears 4 seconds late",
+        "Without the lock, stop ends the daemon, keeps the files and reports failure",
         "./check.sh passes",
         "CI is green on the commit"
       ],
@@ -149,14 +151,15 @@
       "title": "Moved data is not counted as growth",
       "description": "As a user, I want folder growth to compare complete pictures, so that moving 100 GB between disks does not show as +100 GB.",
       "acceptanceCriteria": [
-        "With manual scans, moving a folder from disk1 to disk2 and scanning only disk2 records no growth",
-        "Growth is recorded once disk1 has been scanned too",
+        "Moving 64 MB or 100 GB between disks while they are scanned shows no growth in the report",
+        "Real growth far larger than what changed during the scans still shows",
+        "After a mover run, older scans are used only for disks that did not change",
         "./check.sh passes",
         "CI is green on the commit"
       ],
       "priority": 10,
       "passes": false,
-      "notes": ""
+      "notes": "Known limit: a move by hand that is replaced by exactly the same amount of other data is not noticed."
     },
     {
       "id": "US-014",
@@ -164,6 +167,8 @@
       "description": "As a user, I want numbers of an old disk to end when I replace it.",
       "acceptanceCriteria": [
         "A new disk with the same kernel name does not keep the old disk's folders",
+        "Folders of the old disk are not reported as removed",
+        "Cached folders are dropped as soon as Unraid reports another disk id",
         "A new disk of the same size does not show as hundreds of GB removed, also after a restart",
         "Identity comes from Unraid's disk id, not the kernel name",
         "./check.sh passes",

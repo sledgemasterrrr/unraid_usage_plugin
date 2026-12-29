@@ -76,7 +76,7 @@ test('only a POST carries the token, and it is not in the address', async () => 
   await api('/scan', {}, true);
   const [[get, getOptions], [post, postOptions]] = calls;
   assert.equal(get, '/plugins/usagelens/include/api.php?r=%2Ffiles&min=10&sort=a%26b%3Dc');
-  assert.equal(getOptions.method, undefined);
+  assert.equal(Object.keys(getOptions).length, 0, 'a GET sends nothing besides the address');
   assert.ok(!post.includes('secret'));
   assert.equal(postOptions.method, 'POST');
   assert.equal(postOptions.body.get('csrf_token'), 'secret');

@@ -72,7 +72,7 @@ pub struct DiskScan {
     pub incomplete: bool,
     pub finished: Time,
     pub seconds: u64,
-    /// The disk's free space right after the scan, to tell later whether it is still valid.
+    /// The disk's free space just before the scan, to tell later how much changed since.
     pub free: u64,
     /// [`Disk::identity`](crate::model::Disk::identity) of what was scanned.
     pub identity: u32,

@@ -4,7 +4,7 @@ use crate::broker::{self, Client};
 use crate::config::{Config, Schedule};
 use crate::diagnose::diagnose;
 use crate::docker::{self, Query};
-use crate::history::{History, Range};
+use crate::history::{History, Range, NOISE};
 use crate::library::{self, Scans};
 use crate::model::*;
 use crate::scan::DiskScan;
@@ -12,7 +12,7 @@ use crate::store::{crc32, Cache, Store};
 use crate::telemetry::Telemetry;
 use crate::{scan, sys, unraid};
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -34,8 +34,6 @@ const PARITY: u8 = 1;
 const MOVER: u8 = 2;
 /// Folders smaller than this are not tracked over time.
 const GROWTH_FLOOR: u64 = 1 << 30;
-/// A disk whose free space moved less than this since its scan still looks the same.
-const UNCHANGED: u64 = 100 << 20;
 /// Pause after a scan that did not finish, before trying that disk again by itself.
 const SCAN_RETRY: Duration = Duration::from_secs(3600);
 const DOCKER_ROOT: &str = "/var/lib/docker";
@@ -82,6 +80,8 @@ pub struct State {
     pub scan: ScanStatus,
     pub docker: DockerState,
     pub live: IoSample,
+    /// When the mover was last seen running.
+    pub mover_seen: Time,
 }
 
 pub struct App {
@@ -192,6 +192,11 @@ impl App {
         let containers = self.state().docker.containers.clone();
         let io = telemetry.sample(now, &containers, &storage);
         let mut state = self.state();
+        // Before anyone sees the new disk with the old one's folders.
+        state.scans.retain(|name, scan| {
+            let replaced = |d: &Disk| d.name == *name && !d.is_still(scan.identity);
+            !storage.disks.iter().any(replaced)
+        });
         state.storage = storage;
         state.storage_error = None;
         if let Some(io) = io {
@@ -206,6 +211,9 @@ impl App {
         let parity = if storage.parity_busy { PARITY } else { 0 };
         let mover = if storage.mover_running { MOVER } else { 0 };
         self.hold.store(parity | mover, Relaxed);
+        if storage.mover_running {
+            self.state().mover_seen = now();
+        }
     }
 
     fn sample_space(&self, known: &mut HashMap<String, (u64, u64)>, now: Time) {
@@ -302,7 +310,6 @@ impl App {
                 let state = self.state();
                 state.storage.disks.iter().map(|d| d.name.clone()).collect()
             };
-            let mut just_scanned = HashSet::new();
             for name in names {
                 let resting = failed.get(&name).is_some_and(|t| t.elapsed() < SCAN_RETRY);
                 if request == 0 && resting {
@@ -313,9 +320,8 @@ impl App {
                     ScanResult::Failed => drop(failed.insert(name, Instant::now())),
                     ScanResult::Done => {
                         failed.remove(&name);
-                        just_scanned.insert(name);
                         self.forget_other_disks();
-                        self.record_growth(&just_scanned);
+                        self.record_growth();
                         self.keep_scans(cache);
                     }
                 }
@@ -350,29 +356,47 @@ impl App {
         crc32(&names.flat_map(|n| [n, b"\0"]).collect::<Vec<_>>())
     }
 
-    /// Compare folders over time only when every disk's part is complete and up to date: either
-    /// scanned in this pass, or not changed since. Being "not due yet" is not enough.
-    /// Otherwise a folder moved between disks would count twice, and one that could not be
-    /// read would look deleted.
-    fn record_growth(&self, just_scanned: &HashSet<String>) {
-        let (now, rules) = (now(), self.scan_rules());
+    /// Compare folders over time, but only when every disk's part is there. The disks were
+    /// scanned one after the other, so also record how much they changed since: a folder moved
+    /// in between is counted twice or not at all.
+    fn record_growth(&self) {
+        let disks = self.state().storage.disks.clone();
+        let free: Vec<u64> = disks
+            .iter()
+            .map(|d| sys::fs_space(&d.mount).map_or(d.free, |s| s.1))
+            .collect();
+        let rules = self.scan_rules();
         let State {
-            storage,
             scans,
             history,
+            mover_seen,
             ..
         } = &mut *self.state();
-        let usable = |d: &Disk| {
-            scans.get(&d.name).is_some_and(|scan| {
-                let unchanged = scan.free.abs_diff(d.free) < UNCHANGED;
-                let current = unchanged || just_scanned.contains(&d.name);
-                current && !scan.incomplete && scan.unreadable == 0 && scan.rules == rules
-            })
-        };
-        if storage.disks.iter().all(usable) {
-            let sizes = library::folder_sizes(scans, GROWTH_FLOOR);
-            history.record_folders(now, &sys::utc_offset, sizes, GROWTH_FLOOR, rules);
+        let mut uncertain = 0;
+        let mut identities = Vec::new();
+        for (disk, free) in disks.iter().zip(free) {
+            let Some(scan) = scans.get(&disk.name) else {
+                return;
+            };
+            if scan.incomplete || scan.unreadable > 0 || scan.rules != rules {
+                return;
+            }
+            let changed = scan.free.abs_diff(free);
+            // The mover empties a disk that others fill up again, so free space says too little.
+            let started = scan.finished - scan.seconds as Time;
+            if started <= *mover_seen && changed >= NOISE {
+                return;
+            }
+            uncertain += changed;
+            identities.push(scan.identity);
         }
+        identities.sort_unstable();
+        let mut key = rules.to_le_bytes().to_vec();
+        key.extend(identities.iter().flat_map(|i| i.to_le_bytes()));
+        let sizes = library::folder_sizes(scans, GROWTH_FLOOR);
+        let (at, offset_at) = (now(), &sys::utc_offset);
+        let rules = crc32(&[&key]);
+        history.record_folders(at, offset_at, sizes, GROWTH_FLOOR, rules, uncertain);
     }
 
     /// Whether this disk may be read now. Decided from Unraid's current state each time, because
@@ -429,10 +453,12 @@ impl App {
             limits: scan::Limits::for_disks(self.state().storage.disks.len()),
         };
         let mut gate = |progress: &scan::Progress| self.wait_for_quiet(name, progress, wake);
+        // From before the scan, so that changes during the scan are noticed too.
+        let free = sys::fs_space(&disk.mount).map_or(0, |s| s.1);
         let Some(mut result) = scan::scan(&disk.mount, now(), &options, &mut gate) else {
             return ScanResult::Failed;
         };
-        result.free = sys::fs_space(&disk.mount).map_or(0, |s| s.1);
+        result.free = free;
         result.identity = disk.identity;
         result.rules = self.scan_rules();
         self.state().scans.insert(name.to_owned(), Arc::new(result));
@@ -742,51 +768,82 @@ mod tests {
         })
     }
 
+    /// Yesterday `media` had 100 GB, all on disk1, and everything was scanned.
+    fn app_with_a_yesterday() -> App {
+        let app = App::new(Config::default(), Roots::default(), History::default());
+        let disks = [disk("disk1", 1, 500 * GB), disk("disk2", 2, 500 * GB)];
+        for (disk, media) in disks.iter().zip([100 * GB, 0]) {
+            let scan = scan_of(&app, disk, media);
+            app.state().scans.insert(disk.name.clone(), scan);
+        }
+        app.state().storage.disks = disks.to_vec();
+        app.record_growth();
+        app.state().history.age_folders(86_400);
+        app
+    }
+
+    fn rescan(app: &App, disk: &Disk, media: u64) {
+        let scan = scan_of(app, disk, media);
+        app.state().scans.insert(disk.name.clone(), scan);
+    }
+
+    /// What the page shows for `media`; `None` if nothing can be compared.
+    fn growth(app: &App) -> Option<Vec<i64>> {
+        let range = Range {
+            from: now() - 86_400,
+            to: now() + 1,
+        };
+        let growth = app.state().history.folder_growth(range)?;
+        Some(growth.rows.into_iter().map(|(_, _, delta)| delta).collect())
+    }
+
     #[test]
     fn data_moved_between_disks_is_not_growth() {
-        for schedule in ["", "SCHEDULE=\"manual\""] {
-            let app = App::new(
-                Config::parse(schedule),
-                Roots::default(),
-                History::default(),
-            );
-            let set = |i: usize, disk: Disk, scanned: Option<u64>| {
-                let state = &mut *app.state();
-                if let Some(media) = scanned {
-                    let scan = scan_of(&app, &disk, media);
-                    state.scans.insert(disk.name.clone(), scan);
-                }
-                state.storage.disks.truncate(i);
-                state.storage.disks.push(disk);
-            };
-            let days = || app.state().history.folder_days();
-            // 100 GB went from disk1 to disk2, and only disk2 has been scanned since.
-            app.state().scans.insert(
-                "disk1".into(),
-                scan_of(&app, &disk("disk1", 1, 500 * GB), 100 * GB),
-            );
-            set(0, disk("disk1", 1, 600 * GB), None);
-            set(1, disk("disk2", 2, 400 * GB), Some(100 * GB));
-            app.record_growth(&HashSet::from(["disk2".into()]));
-            assert_eq!(days(), 0, "counted a folder twice");
-            // Once disk1 was scanned too, the picture is complete.
-            app.state().scans.insert(
-                "disk1".into(),
-                scan_of(&app, &disk("disk1", 1, 600 * GB), 0),
-            );
-            app.record_growth(&HashSet::from(["disk1".into()]));
-            assert_eq!(days(), 1);
+        for moved in [GB / 16, 100 * GB] {
+            let app = app_with_a_yesterday();
+            // Moved from disk1 to disk2 after disk1 was scanned and before disk2 was.
+            let after = [
+                disk("disk1", 1, 500 * GB + moved),
+                disk("disk2", 2, 500 * GB - moved),
+            ];
+            app.state().storage.disks = after.to_vec();
+            rescan(&app, &after[1], moved);
+            app.record_growth();
+            assert_eq!(growth(&app), Some(vec![]));
+            // Real growth that is far larger still shows, once disk1 was scanned as well.
+            rescan(&app, &after[0], 150 * GB);
+            app.record_growth();
+            assert_eq!(growth(&app), Some(vec![50 * GB as i64 + moved as i64]));
         }
     }
 
     #[test]
-    fn a_disk_in_use_during_its_own_scan_still_counts() {
-        let app = App::new(Config::default(), Roots::default(), History::default());
-        let scan = scan_of(&app, &disk("disk1", 1, 500 * GB), GB);
-        app.state().scans.insert("disk1".into(), scan);
-        app.state().storage.disks = vec![disk("disk1", 1, 499 * GB)];
-        app.record_growth(&HashSet::from(["disk1".into()]));
-        assert_eq!(app.state().history.folder_days(), 1);
+    fn growth_shows_although_the_disks_were_in_use() {
+        let app = app_with_a_yesterday();
+        rescan(&app, &disk("disk1", 1, 460 * GB), 140 * GB);
+        app.state().storage.disks[0].free = 458 * GB;
+        app.record_growth();
+        assert_eq!(growth(&app), Some(vec![40 * GB as i64]));
+    }
+
+    #[test]
+    fn a_mover_between_two_scans_makes_them_useless() {
+        let app = app_with_a_yesterday();
+        rescan(&app, &disk("disk1", 1, 500 * GB), 100 * GB);
+        app.state().mover_seen = now();
+        app.state().storage.disks[0].free = 499 * GB;
+        app.record_growth();
+        assert_eq!(growth(&app), None);
+    }
+
+    #[test]
+    fn a_replaced_disk_is_not_a_loss_of_folders() {
+        let app = app_with_a_yesterday();
+        let new = disk("disk1", 3, 500 * GB);
+        app.state().storage.disks[0] = new.clone();
+        rescan(&app, &new, 0);
+        app.record_growth();
+        assert_eq!(growth(&app), None);
     }
 
     #[test]

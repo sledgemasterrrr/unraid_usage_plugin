@@ -105,9 +105,11 @@ Memory is bounded: the scan streams, and folds folders under 50 MB into their pa
 entries go first and the page says so.
 
 Disks are recognised by a checksum of Unraid's disk id, not by name or size, so a replacement starts
-with a clean slate. Folder growth is recorded only when every disk was scanned in the same pass or
-has not changed since its scan; otherwise a folder moved between disks would count twice. If that
-is not the case on some day, no growth is recorded for it.
+with a clean slate. Folder growth is recorded only when every disk has a complete scan of the same set
+of disks. The disks are scanned one after the other, so each record also holds how much free space
+changed since each scan began, and only changes at least four times that size are shown. Scans from
+before a mover run are used only for disks that did not change. Not noticed: a folder moved away by hand
+between two scans while other files of exactly the same size take its place.
 
 ## 6. Diagnostics
 

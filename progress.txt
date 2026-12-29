@@ -47,3 +47,17 @@ Started: 2026-12-28
 - **Learnings for future iterations:**
   - Unraid's own styles leak into inputs. Set color-scheme and ::placeholder for both themes, not only for dark.
 ---
+## 2026-12-28 - US-012, US-013, US-014, US-016 (fourth review round), README
+- Codex said HOLD again: the fixes for growth and replaced disks were too narrow, and a daemon that appears late could escape a stop.
+- Growth no longer asks "is this scan current?". It measures how much each disk changed since its scan and shows only what is clearly larger.
+- Folder history now knows which disks it came from. Start confirms or ends the daemon before it gives up the lock.
+- README with header, badges and pictures. MIT license, as the owner decided.
+- Files changed: app.rs, history.rs, unraid.rs, scan.rs, rc.usagelens, usagelens.js, tests, README.md, LICENSE
+- **Learnings for future iterations:**
+  - Test the number the user sees, not an internal step. The first growth test counted records and missed wrong values.
+  - A test with a misspelled setting (SCHEDULE instead of SCAN) silently tested the default.
+  - `wait` without a process number always succeeds. Use `wait $pid` when the result matters.
+  - A file made with fallocate has no data on disk, so reading it does not move the disk counters.
+  - Not followed from the review: special handling of space totals for a disk without id. Unraid drops the id only while
+    parity stands in for the disk, and exchanging a disk needs an array stop, which also stops the daemon.
+---
