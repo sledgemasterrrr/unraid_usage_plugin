@@ -283,8 +283,8 @@
         "CI is green on the commit"
       ],
       "priority": 18,
-      "passes": false,
-      "notes": "Found on the first real server (Unraid 7.3.2, 79 containers, 97 images, btrfs): the web interface hung for minutes after the installation."
+      "passes": true,
+      "notes": "Found on the first real server (Unraid 7.3.2, 79 containers, 97 images, btrfs): the web interface hung for minutes after the installation. Checked on commit 80acc7a, CI included. With 79 containers on btrfs, Docker used 0.037 of a core with Usage Lens and 0.036 without, and docker ps took at most 115 ms; the old request used 3.75 cores. Measuring on request took 197 s, stopped after 1 s when asked, and docker ps took at most 41 ms meanwhile. Codex: RELEASE after five rounds. Pages seen in a light and a dark theme with test data. Not checked: a real server (US-011)."
     },
     {
       "id": "US-019",

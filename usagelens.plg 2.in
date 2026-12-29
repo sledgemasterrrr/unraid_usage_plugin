@@ -1,0 +1,44 @@
+<?xml version="1.0" standalone="yes"?>
+<!DOCTYPE PLUGIN [
+<!ENTITY name    "usagelens">
+<!ENTITY version "@VERSION@">
+<!ENTITY repo    "https://github.com/sledgemasterrrr/unraid_usage_plugin">
+<!ENTITY package "&name;-&version;-x86_64-1.txz">
+<!ENTITY sha256  "@SHA256@">
+<!ENTITY config  "/boot/config/plugins/&name;">
+]>
+<PLUGIN name="&name;" author="sledgemasterrrr" version="&version;" launch="UsageLens" icon="pie-chart" min="6.12.0"
+        pluginURL="&repo;/releases/latest/download/usagelens.plg" support="&repo;/issues">
+<CHANGES>
+###&version;
+- See &repo;/releases
+</CHANGES>
+
+<FILE Name="&config;/&package;" Run="upgradepkg --install-new">
+<URL>&repo;/releases/download/&version;/&package;</URL>
+<SHA256>&sha256;</SHA256>
+</FILE>
+
+<FILE Run="/bin/bash">
+<INLINE>
+# Drop packages of older versions from the flash drive; settings and history stay.
+find &config; -maxdepth 1 -name 'usagelens-*.txz' ! -name '&package;' -delete
+if ! /usr/local/sbin/usagelensd --check; then
+  echo "This system cannot enforce read-only mode, so Usage Lens will not run."
+fi
+/usr/local/emhttp/plugins/&name;/scripts/rc.usagelens restart
+exit 0
+</INLINE>
+</FILE>
+
+<FILE Run="/bin/bash" Method="remove">
+<INLINE>
+/usr/local/emhttp/plugins/&name;/scripts/rc.usagelens stop
+removepkg &name;
+find &config; -maxdepth 1 -name 'usagelens-*.txz' -delete
+echo "Usage Lens is removed. Your settings and history are kept in &config;"
+echo "Delete that folder yourself if you do not want them."
+exit 0
+</INLINE>
+</FILE>
+</PLUGIN>
