@@ -115,13 +115,13 @@ for (const file of ['usagelens.js', 'usagelens-tile.js']) {
       replaceChildren(...children) { this.children = children; }
       contains() { return false; }
     }
-    const root = new El('div'), timers = [];
+    const root = new El('div'), timers = [], later = [];
     let asked = 0;
     const window = { csrf_token: 'x', addEventListener() {} };
     const document = { hidden: false, createElement: t => new El(t), createElementNS: (_, t) => new El(t), getElementById: () => root, addEventListener() {} };
     const location = { hash: '' }, history = { replaceState() {} };
     const world = {
-      window, document, location, history, Node, URLSearchParams, AbortSignal, setTimeout: () => 0, clearTimeout() {},
+      window, document, location, history, Node, URLSearchParams, AbortSignal, setTimeout: f => later.push(f), clearTimeout() {},
       getComputedStyle: () => ({ color: 'rgb(0, 0, 0)' }), setInterval: f => timers.push(f),
       fetch: async () => { asked++; return { json: async () => ({ error: 'Switched off.', off: true }) }; },
     };
@@ -137,3 +137,15 @@ for (const file of ['usagelens.js', 'usagelens-tile.js']) {
     assert.equal(asked, 2, 'asked again while a question was open');
   });
 }
+
+test('the Docker page says what a measurement waits for, also before it has begun', async () => {
+  const read = name => fs.readFileSync(path.join(__dirname, '../package/usr/local/emhttp/plugins/usagelens', name), 'utf8');
+  const source = read('usagelens.js');
+  const line = source.split('\n').find(l => l.includes("d.job === 'stopping' ? 'Stopping"));
+  const expression = line.slice(line.indexOf("d.job === 'stopping'"), line.indexOf("),", line.indexOf('not measured yet')));
+  const say = d => vm.runInNewContext(expression, { d, ago: () => 'just now', status: {} });
+  assert.equal(say({ job: 'running', waiting: 'x', measuring: null }), 'Paused for x');
+  assert.equal(say({ job: 'running', waiting: 'x', measuring: [1, 7] }), 'Paused for x: 1 of 7 done');
+  assert.equal(say({ job: 'running', waiting: null, measuring: [1, 7] }), 'Measuring containers: 1 of 7 done');
+  assert.equal(say({ job: 'asked', waiting: null, measuring: null }), 'Measuring starts…');
+});

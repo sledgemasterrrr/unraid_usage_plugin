@@ -175,3 +175,10 @@ Started: 2026-12-28
   - A safeguard that runs as root needs the same suspicion as the thing it guards against: what does it change for others?
   - `node --check` finds no missing names. Run the page in a test.
 ---
+## 2026-12-29 - US-021 to US-024 (second review round)
+- Codex: HOLD, two blockers, both in how the control group was made. Now every start makes one with a random name (mktemp), so there is nothing to clear away, to wait for or to share.
+- Also: the wait for Docker's first container moved into the locked start; the brake asks the guard directly and stays on without fresh news; a stop beats a hang found at the same moment; the pages' last ungated request is gated.
+- Not changed: connecting to a Docker that does not accept connections (US-019). That wait ends when Docker accepts or goes away, and until then nothing heavy should run anyway.
+- **Learnings for future iterations:**
+  - A fixed name for something shared needs rules about owners, leftovers and races. A random name needs none.
+---

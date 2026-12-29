@@ -104,15 +104,18 @@ pub fn lowest_priority() {}
 
 /// Whether the kernel limits our memory and processor time, as the service script arranged.
 pub fn is_limited(roots: &Roots) -> bool {
+    let groups = std::fs::read_to_string(roots.proc.join("self/cgroup")).unwrap_or_default();
+    let ours =
+        |l: &str| Some(l.strip_prefix("0::/")?.to_owned()).filter(|g| g.starts_with("usagelens."));
+    let Some(group) = groups.lines().find_map(ours) else {
+        return false;
+    };
     // What the page says, and what rc.usagelens sets.
     let is = |file: &str, limit: &str| {
-        let path = roots.sys.join("fs/cgroup/usagelens").join(file);
+        let path = roots.sys.join("fs/cgroup").join(&group).join(file);
         std::fs::read_to_string(path).is_ok_and(|s| s.trim_end() == limit)
     };
-    let group = std::fs::read_to_string(roots.proc.join("self/cgroup"));
-    group.is_ok_and(|g| g.lines().any(|l| l == "0::/usagelens"))
-        && is("memory.max", "536870912")
-        && is("cpu.max", "50000 100000")
+    is("memory.max", "536870912") && is("cpu.max", "50000 100000")
 }
 
 /// Close every descriptor we were started with except the standard three, and point those at
@@ -188,15 +191,35 @@ mod tests {
             sys: dir.join("sys"),
             ..Roots::default()
         };
-        let group = roots.sys.join("fs/cgroup/usagelens");
+        let group = roots.sys.join("fs/cgroup/usagelens.0123456789");
         std::fs::create_dir_all(&group).unwrap();
         std::fs::create_dir_all(roots.proc.join("self")).unwrap();
         for (ours, memory, cpu, expected) in [
-            ("0::/usagelens\n", "536870912\n", "50000 100000\n", true),
+            (
+                "0::/usagelens.0123456789\n",
+                "536870912\n",
+                "50000 100000\n",
+                true,
+            ),
             ("0::/\n", "536870912\n", "50000 100000\n", false),
-            ("0::/usagelens\n", "max\n", "50000 100000\n", false),
-            ("0::/usagelens\n", "8589934592\n", "50000 100000\n", false),
-            ("0::/usagelens\n", "536870912\n", "max 100000\n", false),
+            (
+                "0::/usagelens.0123456789\n",
+                "max\n",
+                "50000 100000\n",
+                false,
+            ),
+            (
+                "0::/usagelens.0123456789\n",
+                "8589934592\n",
+                "50000 100000\n",
+                false,
+            ),
+            (
+                "0::/usagelens.0123456789\n",
+                "536870912\n",
+                "max 100000\n",
+                false,
+            ),
         ] {
             std::fs::write(roots.proc.join("self/cgroup"), ours).unwrap();
             std::fs::write(group.join("memory.max"), memory).unwrap();

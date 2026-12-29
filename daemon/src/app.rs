@@ -125,7 +125,7 @@ pub struct App {
     /// What needs the disks now: [`PARITY`], [`MOVER`], both or nothing.
     hold: AtomicU8,
     /// What all heavy work must wait for.
-    brake: Mutex<Option<Reason>>,
+    brake: Mutex<(Instant, Option<Reason>)>,
     patience: Duration,
     long_measure: Duration,
     /// 0 = none, 1 = awake disks, 2 = all disks.
@@ -166,7 +166,7 @@ impl App {
             }),
             guard: Guard::default(),
             hold: AtomicU8::new(0),
-            brake: Mutex::new(None),
+            brake: Mutex::new((Instant::now(), None)),
             patience: PATIENCE,
             long_measure: LONG_MEASURE,
             scan_request: AtomicU8::new(0),
@@ -179,13 +179,20 @@ impl App {
     }
 
     fn look_around(&self) {
-        let docker = self.guard.docker_is_slow().then_some(brake::SLOW_DOCKER);
-        let reason = docker.or_else(|| brake::server(&self.roots.proc));
-        *self.brake.lock().unwrap_or_else(|e| e.into_inner()) = reason;
+        *self.last_look() = (Instant::now(), brake::server(&self.roots.proc));
     }
 
+    fn last_look(&self) -> MutexGuard<'_, (Instant, Option<Reason>)> {
+        self.brake.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Why heavy work must wait now.
     fn brake(&self) -> Option<Reason> {
-        *self.brake.lock().unwrap_or_else(|e| e.into_inner())
+        if self.guard.docker_is_slow() {
+            return Some(brake::SLOW_DOCKER);
+        }
+        let (at, reason) = *self.last_look();
+        reason.or((at.elapsed() >= brake::NEWS_AGE).then_some(brake::NO_NEWS))
     }
 
     pub fn request_scan(&self, wake: bool) {
@@ -1497,7 +1504,7 @@ mod tests {
         let docker = FakeDocker {
             meanwhile: |app, q| {
                 if matches!(q, Query::Measure(id) if id.as_str().ends_with("02")) {
-                    *app.brake.lock().unwrap() = Some(brake::SLOW_DOCKER);
+                    app.last_look().1 = Some(brake::SLOW_DOCKER);
                 }
             },
             set_up: |app| app.patience = Duration::from_millis(500),
@@ -1513,7 +1520,7 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 assert_eq!(count(&asked, is_heavy), 4);
-                *app.brake.lock().unwrap() = None;
+                app.last_look().1 = None;
             });
             app.docker_round(&mut client, &mut plan, Instant::now());
         });
@@ -1533,9 +1540,17 @@ mod tests {
         let all = asked.lock().unwrap().len();
         app.docker_round(&mut client, &mut plan, later);
         assert_eq!(asked.lock().unwrap().len(), all + 1);
-        *app.brake.lock().unwrap() = None;
+        app.last_look().1 = None;
         app.docker_round(&mut client, &mut plan, later);
         assert!(asked.lock().unwrap().len() > all + 2);
+    }
+
+    #[test]
+    fn heavy_work_waits_if_nobody_looks_at_the_server() {
+        let app = App::new(Config::default(), Roots::default(), History::default());
+        assert_eq!(app.brake(), None);
+        app.last_look().0 = Instant::now().checked_sub(brake::NEWS_AGE).unwrap();
+        assert_eq!(app.brake(), Some(brake::NO_NEWS));
     }
 
     #[test]
@@ -1545,7 +1560,7 @@ mod tests {
             changes: 100_000,
             meanwhile: |app, q| {
                 if matches!(q, Query::Changes(_)) {
-                    *app.brake.lock().unwrap() = Some(brake::SLOW_DOCKER);
+                    app.last_look().1 = Some(brake::SLOW_DOCKER);
                 }
             },
             set_up: |app| app.patience = Duration::ZERO,
@@ -1565,7 +1580,7 @@ mod tests {
         let (app, mut client, asked) = FakeDocker {
             set_up: |app| {
                 app.patience = Duration::ZERO;
-                *app.brake.get_mut().unwrap() = Some(brake::SLOW_DOCKER);
+                app.last_look().1 = Some(brake::SLOW_DOCKER);
             },
             ..FakeDocker::default()
         }
@@ -1603,7 +1618,7 @@ mod tests {
             (Some(brake::SLOW_DOCKER), None),
             (None, Some(brake::BUSY_DISK)),
         ] {
-            *app.brake.lock().unwrap() = reason;
+            app.last_look().1 = reason;
             let others = Arc::new(Mutex::new(others));
             let (shared, theirs) = (app.clone(), others.clone());
             let scan = std::thread::spawn(move || {
@@ -1619,7 +1634,7 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(50));
             assert!(!scan.is_finished());
-            *app.brake.lock().unwrap() = None;
+            app.last_look().1 = None;
             *others.lock().unwrap() = None;
             assert!(!scan.join().unwrap());
         }

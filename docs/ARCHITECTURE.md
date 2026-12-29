@@ -54,15 +54,15 @@ Lifetime = array lifetime. Started by the `started` event, stopped by `stopping_
 before disks unmount, so an open directory can never block an array stop. SIGKILL is safe.
 
 Limits from outside: before the service script becomes the daemon, it enters a control group of its own,
-`/sys/fs/cgroup/usagelens`: half a core, 512 MB (including the kernel's caches for our folder walks), 24
+`/sys/fs/cgroup/usagelens.<random>`: half a core, 512 MB (including the kernel's caches for our folder walks), 24
 threads. If memory runs out there, the kernel ends the whole group and nothing else. The
 script never switches on a controller for that, because it would change how the kernel divides the
-processor between all other groups. Docker does so with its first container, and `event/started` waits up to 5 s
-for that. The group is always a new one: limits on a group that exists could end programs of others. The script also lowers its priority, makes itself the first victim when the server
+processor between all other groups. Docker does so with its first container, and a start with the array waits up to 5 s
+for that. The group is always a new one with a random name: limits on a group that exists could end programs of others. The script also lowers its priority, makes itself the first victim when the server
 runs out of memory, and limits the address space of each process, which works without control groups too.
 The page claims the limits only if the daemon finds itself in that group with these values. None of this limits Docker.
 
-Brake (`brake.rs`): folder scans and container measurements pause while Docker takes 3 s to answer (asked
+Brake (`brake.rs`): folder scans and container measurements pause while nobody could look at the server for 15 s, while Docker takes 3 s to answer (asked
 every 15 s), more than 1.5 processes per processor want to run, or less than 512 MB of memory is free. A scan
 also pauses while more than 10 MB/s go to or from the spinning disk it reads: our own reading is slower
 than that, and while we pause, all of it is others'. A measurement that waits for 5 minutes ends. Pressure

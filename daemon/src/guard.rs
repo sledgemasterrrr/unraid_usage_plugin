@@ -202,6 +202,9 @@ impl Guard {
         let mut checked = Instant::now();
         while !stopping() {
             std::thread::sleep(Duration::from_secs(1));
+            if stopping() {
+                break; // whatever hangs now, somebody was quicker to switch us off
+            }
             let now = Instant::now();
             let signs = *self.signs();
             if let Some(hang) = signs.hanging(now, checked) {
@@ -435,6 +438,16 @@ mod tests {
         let text = std::fs::read_to_string(path.join("off-switch.txt")).unwrap();
         assert_eq!(text, "Usage Lens off switch: 1\n");
         std::fs::remove_dir_all(&path).unwrap();
+    }
+
+    #[test]
+    fn a_stop_at_the_last_moment_is_not_a_hang() {
+        static ASKED: AtomicBool = AtomicBool::new(false);
+        let guard = Guard::default();
+        guard.signs().main = Instant::now().checked_sub(LIMIT).unwrap();
+        let (sender, hangs) = std::sync::mpsc::channel();
+        guard.watch(sender, || ASKED.swap(true, SeqCst)); // told to stop while it sleeps
+        assert!(hangs.recv().is_err());
     }
 
     #[test]

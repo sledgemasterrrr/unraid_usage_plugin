@@ -1,8 +1,2 @@
 #!/bin/bash
-# Docker starts its containers at this moment, and the first one switches on the kernel's limits
-# that rc.usagelens uses. Give it a chance, but never hold up the array for more than 5 seconds.
-for _ in {1..25}; do
-  if [[ ! -S /var/run/docker.sock ]] || grep -qw memory /sys/fs/cgroup/cgroup.subtree_control; then break; fi
-  sleep 0.2
-done >/dev/null 2>&1
 exec /usr/local/emhttp/plugins/usagelens/scripts/rc.usagelens start >/dev/null 2>&1

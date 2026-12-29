@@ -22,6 +22,10 @@ pub type Reason = &'static str;
 pub const SLOW_DOCKER: Reason = "Docker, which answers slowly";
 const BUSY_CPU: Reason = "other programs, because the processor is very busy";
 const LITTLE_MEMORY: Reason = "other programs, because little memory is free";
+/// Our own main loop does not come round, so nobody knows how the server is.
+pub const NO_NEWS: Reason = "the server, which responds slowly";
+/// After this long without looking around.
+pub const NEWS_AGE: Duration = Duration::from_secs(15);
 pub const BUSY_DISK: Reason = "other programs that use this disk";
 
 /// Whether the server as a whole is short of something. What cannot be read counts as fine.
