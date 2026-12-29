@@ -3,7 +3,7 @@
 # Never run this on a real server: it formats loop images and mounts them under /mnt.
 set -euo pipefail
 [[ ${CI:-} == true && $EUID -eq 0 ]] || { echo "only for CI, as root"; exit 1; }
-bin=$(realpath "$1"); root=$(cd "$(dirname "$0")/.." && pwd); work=$(mktemp -d)
+bin=$(realpath "$1"); work=$(mktemp -d)
 emhttp=$work/emhttp; data=$work/data; sock=$work/run.sock
 mkdir -p "$emhttp" "$data"
 step() { echo; echo "=== $*"; }
@@ -92,14 +92,14 @@ check "answers and reports the lock" '.locked == true' "$(ask 'GET /status')"
 step "both processes are locked down"
 broker=$(pgrep -P $pid)
 for p in $pid $broker; do
-  grep -E '^(Uid|CapEff|CapBnd|Seccomp|NoNewPrivs):' /proc/$p/status
-  [[ $(awk '/^Seccomp:/{print $2}' /proc/$p/status) == 2 ]] || fail "no seccomp on $p"
-  [[ $(awk '/^NoNewPrivs:/{print $2}' /proc/$p/status) == 1 ]] || fail "no_new_privs missing on $p"
-  [[ $(awk '/^Uid:/{print $2$3$4$5}' /proc/$p/status) != *0000* ]] || fail "$p is root"
+  grep -E '^(Uid|CapEff|CapBnd|Seccomp|NoNewPrivs):' "/proc/$p/status"
+  [[ $(awk '/^Seccomp:/{print $2}' "/proc/$p/status") == 2 ]] || fail "no seccomp on $p"
+  [[ $(awk '/^NoNewPrivs:/{print $2}' "/proc/$p/status") == 1 ]] || fail "no_new_privs missing on $p"
+  [[ $(awk '/^Uid:/{print $2$3$4$5}' "/proc/$p/status") != *0000* ]] || fail "$p is root"
 done
 [[ $(awk '/^CapEff:/{print $2}' /proc/$pid/status) == 0000000000080004 ]] || fail "unexpected daemon capabilities"
-[[ $(awk '/^CapEff:/{print $2}' /proc/$broker/status) == 0000000000000000 ]] || fail "broker has capabilities"
-for t in /proc/$pid/task/*; do grep -q '^Seccomp:.*2' "$t/status" || fail "thread without seccomp"; done
+[[ $(awk '/^CapEff:/{print $2}' "/proc/$broker/status") == 0000000000000000 ]] || fail "broker has capabilities"
+for t in "/proc/$pid/task/"*; do grep -q '^Seccomp:.*2' "$t/status" || fail "thread without seccomp"; done
 
 step "folder scan and search"
 wait_for 60 "sees both disks" 'GET /status' '.storage.disks | length == 2'

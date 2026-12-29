@@ -10,3 +10,6 @@ dist/
 .claude/skills/*
 !.claude/skills/unraid-plugin
 !.claude/skills/rust-bug-classes
+/fuzz/target
+/fuzz/corpus
+/fuzz/artifacts

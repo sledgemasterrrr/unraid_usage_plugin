@@ -7,14 +7,14 @@ on:
 permissions:
   contents: read
 jobs:
-  test:
+  lint:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: |
-          rustup toolchain install stable --profile minimal -c clippy -c rustfmt -t x86_64-unknown-linux-musl
-          sudo apt-get update -q && sudo apt-get install -yq xfsprogs btrfs-progs socat jq shellcheck php-cli
+          rustup toolchain install stable --profile minimal -c clippy -c rustfmt
+          sudo apt-get update -q && sudo apt-get install -yq shellcheck php-cli
       - name: Format and lint
         run: |
           cargo fmt --check
@@ -29,17 +29,30 @@ jobs:
           ! grep -rnE 'shell_exec|\bexec\(|system\(|passthru|popen|proc_open|unlink|file_put_contents|fopen' package --include='*.php' --include='*.page'
           # Only these files may contain unsafe code.
           test "$(grep -rlE 'allow\(unsafe_code\)' daemon/src | sort | tr '\n' ' ')" = "daemon/src/sandbox.rs daemon/src/sys.rs "
+      - name: Known vulnerabilities in dependencies
+        run: |
+          curl -sSfL https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv0.21.2/cargo-audit-x86_64-unknown-linux-musl-v0.21.2.tgz | tar xz -C /tmp
+          /tmp/cargo-audit-*/cargo-audit audit
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install stable --profile minimal -t x86_64-unknown-linux-musl
       - name: Unit tests
         run: cargo test --locked
       - name: Lock-down test on a real kernel
         run: |
           cargo test --locked --target x86_64-unknown-linux-musl --test sandbox --no-run
           sudo -E env "PATH=$PATH" cargo test --locked --target x86_64-unknown-linux-musl --test sandbox -- --ignored
-          sudo chown -R "$USER" target ~/.cargo
-      - name: Known vulnerabilities in dependencies
-        run: |
-          curl -sSfL https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv0.21.2/cargo-audit-x86_64-unknown-linux-musl-v0.21.2.tgz | tar xz -C /tmp
-          /tmp/cargo-audit-*/cargo-audit audit
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          rustup toolchain install stable --profile minimal -t x86_64-unknown-linux-musl
+          sudo apt-get update -q && sudo apt-get install -yq xfsprogs btrfs-progs socat jq
       - name: Build package
         run: |
           version=${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '2000.01.01' }}
@@ -58,7 +71,7 @@ jobs:
           path: dist/
   release:
     if: startsWith(github.ref, 'refs/tags/')
-    needs: test
+    needs: [lint, test, package]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

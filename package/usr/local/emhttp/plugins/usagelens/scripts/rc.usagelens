@@ -66,6 +66,7 @@ case "$1" in
   start) start ;;
   stop) stop ;;
   restart) stop; start ;;
-  status) [[ -n $(running_pid) ]] && echo "running" || { echo "stopped"; exit 1; } ;;
+  status)
+    if [[ -n $(running_pid) ]]; then echo "running"; else echo "stopped"; exit 1; fi ;;
   *) echo "usage: $0 start|stop|restart|status"; exit 1 ;;
 esac
