@@ -27,7 +27,8 @@ Docker: access to the Docker socket is equivalent to admin rights, so the main d
 have it. Before locking down, `usagelensd` forks a small **broker** process. The broker has no
 capabilities and cannot open any file; its only input is a fixed 33-byte message (an opcode and a
 container id) and its only output is the reply to one of a closed list of `GET` requests. The main
-daemon is not in the `docker` group and `connect` is not on its seccomp list. The honest limit:
+daemon is not in the `docker` group and `connect` is not on its seccomp list. A second broker, the
+same code, only asks for the container list, for the guard in section 2. The honest limit:
 the kernel cannot inspect HTTP, so the broker's roughly 100 lines are trusted code.
 
 What this guarantee covers: user data, containers, and system configuration. The daemon does write
@@ -51,6 +52,20 @@ No async runtime, no database, no C dependencies. Static musl binary.
 
 Lifetime = array lifetime. Started by the `started` event, stopped by `stopping_svcs`
 before disks unmount, so an open directory can never block an array stop. SIGKILL is safe.
+
+Guard (`guard.rs`): Docker is asked for its containers every 15 s over a connection of its own, because
+measuring one container may rightly take minutes. If an answer takes 90 s, or our main loop does not come
+round for that long, or we do not get to run at all, the daemon notes the reason in `off-switch.txt`, saves
+its history and ends; each of these steps has a time limit. The file is opened before the lock-down and
+only one character in it ever changes, so there is no half-written note. While it holds a reason, neither
+the service script nor the daemon starts, whether after a reboot, an update or an array start. Only
+`rc.usagelens apply` removes it, and only if Yes was chosen on a settings page that showed this very
+shutdown, so an older open page cannot switch us on by accident. Each Docker counts only after its first answer, because a
+starting one accepts requests minutes before it answers them; a new socket means a new Docker. When the
+array stops, we stop first (`event/stopping`), so a slow end of Docker is no reason. Not covered: slow
+Unraid pages while Docker answers, work that Docker had already begun when we ended, a flash drive that
+fails at the same moment (we end, but may start again with the array), and a process that the kernel
+itself holds in a hanging disk (it does nothing more, but ends only when the disk answers).
 
 ## 3. Data collection and its cost
 

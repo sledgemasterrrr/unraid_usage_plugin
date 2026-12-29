@@ -297,9 +297,30 @@
         "./check.sh passes",
         "CI is green on the commit"
       ],
-      "priority": 19,
+      "priority": 20,
       "passes": false,
       "notes": "Found in the third review of US-018, older than that story. Only our own Docker page would wait: no extra load for the server, and it ends when Docker restarts."
+    },
+    {
+      "id": "US-020",
+      "title": "Switch itself off when something hangs",
+      "description": "As the owner, I want Usage Lens to disable itself when the server becomes unresponsive for 90 seconds, so that I never have to rescue the server from it.",
+      "acceptanceCriteria": [
+        "If Docker does not answer for 90 seconds, also during a measurement, the daemon ends by itself: shown in CI with a frozen Docker",
+        "The same if Usage Lens itself is stuck or the server does not let it run",
+        "A Docker that is only starting, or slow but answering, does not count",
+        "It stays off after a restart, a reboot and an update, until somebody chooses Yes in the settings",
+        "Page, tile and settings say why",
+        "The history is saved first",
+        "The lock allows nothing new",
+        "Seen in a light and a dark theme",
+        "Someone other than the author reviewed it",
+        "./check.sh passes",
+        "CI is green on the commit"
+      ],
+      "priority": 19,
+      "passes": false,
+      "notes": ""
     }
   ]
 }

@@ -8,11 +8,12 @@ use crate::sandbox::{self, Role};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
 use std::time::Duration;
 
 const SOCKET: &str = "/var/run/docker.sock";
 const MAX_REPLY: u64 = 16 << 20;
+/// Our own process is gone, which says nothing about Docker.
+pub const GONE: &str = "Docker broker is gone";
 /// Measuring one large container can take minutes with btrfs or ZFS.
 const TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -79,7 +80,7 @@ impl Client {
 
     /// Send one query and return the decoded HTTP body.
     pub fn ask(&mut self, query: &Query) -> Result<Vec<u8>, String> {
-        let gone = |e: io::Error| format!("Docker broker is gone: {e}");
+        let gone = |e: io::Error| format!("{GONE}: {e}");
         self.broker.write_all(&query.encode()).map_err(gone)?;
         let mut head = [0; 5];
         self.broker.read_exact(&mut head).map_err(gone)?;
@@ -96,7 +97,12 @@ impl Client {
     }
 }
 
-/// True if Docker's socket exists, i.e. the service is enabled.
-pub fn docker_present() -> bool {
-    Path::new(SOCKET).exists()
+/// Inode and change time of its socket.
+pub type DockerId = (u64, i64, i64);
+
+/// Something if Docker's socket exists, i.e. the service is enabled. Docker makes a new socket
+/// whenever it starts, so another value means another Docker.
+pub fn docker_id() -> Option<DockerId> {
+    let meta = std::fs::metadata(SOCKET).ok()?;
+    Some((meta.ino(), meta.ctime(), meta.ctime_nsec()))
 }

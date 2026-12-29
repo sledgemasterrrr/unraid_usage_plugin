@@ -107,5 +107,31 @@ if [[ $storage == btrfs ]]; then
   ((load > alone * 3 / 2 + 30)) || fail "the old request is not heavy here, so this test proves nothing"
   wait $old
 fi
+if [[ $storage != btrfs ]]; then # there, measuring is over before Docker could be frozen
+  kill -TERM $pid; wait $pid || fail "bad exit code"
+  echo; echo "ALL PASSED"; exit
+fi
+
+echo "=== Docker hangs in the middle of a measurement: Usage Lens ends by itself and stays off"
+since=$(ask 'GET /summary' | jq .since) # so far only in memory: the first save is due after six hours
+[[ $since -gt 1700000000 && $since -lt $(($(date +%s) - 600)) ]] || fail "no history to lose: $since"
+ask 'POST /docker?start=1' >/dev/null
+for ((i = 0; i < 30; i++)); do is '.job == "running" and .measuring[0] > 0' && break; sleep 1; done
+is '.job == "running" and .measuring[0] > 0' || fail "not measuring, so this would test nothing"
+kill -STOP "$dockerd"; began=$SECONDS
+while kill -0 $pid 2>/dev/null && ((SECONDS - began < 135)); do sleep 1; done
+took=$((SECONDS - began)); kill -CONT "$dockerd"
+! kill -0 $pid 2>/dev/null || fail "still running after $took s"
+wait $pid || fail "bad exit code"
+((took >= 85)) || fail "gave up after only $took s"
+echo "ended after $took s"
+[[ $(cat "$work/data/off-switch.txt") == "Usage Lens off switch: 1" ]] || fail "did not note why"
+rm -f "$sock"
+code=0; timeout -k 5 20 "$bin" --data "$work/data" --socket "$sock" --emhttp "$work/emhttp" 2>>"$work/log" || code=$?
+((code == 1)) || fail "started again, or ended for another reason: $code"
+rm -f "$work/data/off-switch.txt" "$sock"
+"$bin" --data "$work/data" --socket "$sock" --emhttp "$work/emhttp" 2>>"$work/log" & pid=$!
+for ((i = 0; i < 100; i++)); do [[ -S $sock ]] && ask 'GET /summary' >/dev/null 2>&1 && break; sleep 0.2; done
+[[ $(ask 'GET /summary' | jq .since) == "$since" ]] || fail "lost the history"
 kill -TERM $pid; wait $pid || fail "bad exit code"
 echo; echo "ALL PASSED"

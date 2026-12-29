@@ -4,6 +4,7 @@ pub mod broker;
 pub mod config;
 pub mod diagnose;
 pub mod docker;
+pub mod guard;
 pub mod history;
 pub mod library;
 pub mod model;

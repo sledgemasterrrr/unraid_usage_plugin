@@ -6,6 +6,9 @@ Tag="pie-chart"
 ---
 <?php
 $cfg = parse_plugin_cfg('usagelens');
+require_once '/usr/local/emhttp/plugins/usagelens/include/off.php';
+$off = usagelens_off();
+if ($off) $cfg['SERVICE'] = 'disable'; // so that choosing Yes is a change that can be applied
 $hours = [];
 for ($i = 0; $i < 24; $i++) $hours[$i] = sprintf('%02d:00', $i);
 $select = function (string $name, array $options) use ($cfg) {
@@ -17,10 +20,17 @@ $select = function (string $name, array $options) use ($cfg) {
 <form method="POST" action="/update.php" target="progressFrame">
 <input type="hidden" name="#file" value="usagelens/usagelens.cfg">
 <input type="hidden" name="#command" value="/plugins/usagelens/scripts/rc.usagelens">
-<input type="hidden" name="#arg[1]" value="restart">
+<input type="hidden" name="#arg[1]" value="apply">
+<input type="hidden" name="#arg[2]" value="<?=$off[1] ?? ''?>">
+<?php if ($off): ?>
+
+<p><b><?=$off[0]?></b> That was on <?=date('Y-m-d \a\t H:i', $off[1])?>. To start it again, choose Yes below and press Apply.</p>
+<?php endif; ?>
 
 Run Usage Lens:
 : <?php $select('SERVICE', ['enable' => 'Yes', 'disable' => 'No']); ?>
+
+> Usage Lens switches itself off if Docker, the server or Usage Lens itself does not respond for 90 seconds. It then stays off until you choose Yes here.
 
 Measure folders:
 : <?php $select('SCAN', ['daily' => 'Every day', 'weekly' => 'Every week', 'manual' => 'Only when I press Scan now']); ?>

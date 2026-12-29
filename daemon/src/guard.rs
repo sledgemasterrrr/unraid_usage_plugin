@@ -1,0 +1,309 @@
+//! The last safety net: if Docker, this program or the whole server stops responding for
+//! [`LIMIT`], Usage Lens ends and stays off until somebody switches it on again.
+//!
+//! Docker is asked through a connection of its own, because the other one may rightly be busy
+//! for minutes with measuring one container.
+
+use crate::app::nap;
+use crate::broker::{Client, DockerId, GONE};
+use crate::docker::Query;
+use crate::store::OffSwitch;
+use crate::sys;
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+const LIMIT: Duration = Duration::from_secs(90);
+/// Seconds between questions to Docker.
+pub const PROBE: u64 = 15;
+/// For saving the history before a forced end.
+const SAVE_TIME: Duration = Duration::from_secs(10);
+
+/// What did not respond. The numbers are what the note on the flash drive holds; the pages
+/// have the texts for them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hang {
+    Docker = 1,
+    Ourselves = 2,
+    Server = 3,
+}
+
+pub struct Guard {
+    signs: Mutex<Signs>,
+    giving_up: AtomicBool,
+    noted: AtomicBool,
+}
+
+#[derive(Clone, Copy)]
+struct Signs {
+    /// When the main loop last came round.
+    main: Instant,
+    /// Which Docker was last asked by [`Guard::probe_docker`], and since when it owes an answer.
+    asked: Option<(DockerId, Instant)>,
+    /// Which Docker answered last, and when it did so first.
+    known: Option<(DockerId, Instant)>,
+    /// Since when we cannot ask Docker any more. Without that, nobody would notice a hang.
+    blind: Option<Instant>,
+}
+
+impl Signs {
+    /// `checked` is when we last looked.
+    fn hanging(&self, now: Instant, checked: Instant) -> Option<Hang> {
+        let too_long = |since| now.saturating_duration_since(since) >= LIMIT;
+        // Docker accepts questions long before it answers any while it starts, and that may
+        // take minutes. So each one counts only from its own first answer on.
+        let docker = match (self.asked, self.known) {
+            (Some((asked, since)), Some((known, first))) if asked == known => {
+                too_long(since.max(first))
+            }
+            _ => false,
+        };
+        if too_long(checked) {
+            Some(Hang::Server)
+        } else if docker {
+            Some(Hang::Docker)
+        } else if too_long(self.main) || self.blind.is_some_and(too_long) {
+            Some(Hang::Ourselves)
+        } else {
+            None
+        }
+    }
+}
+
+impl Default for Guard {
+    fn default() -> Self {
+        let signs = Signs {
+            main: Instant::now(),
+            asked: None,
+            known: None,
+            blind: None,
+        };
+        Self {
+            signs: Mutex::new(signs),
+            giving_up: AtomicBool::new(false),
+            noted: AtomicBool::new(false),
+        }
+    }
+}
+
+impl Guard {
+    fn signs(&self) -> MutexGuard<'_, Signs> {
+        self.signs.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Call whenever the main loop comes round. It needs the state, the disks and the flash
+    /// drive for that, so it stands still if any of them does.
+    pub fn alive(&self) {
+        self.signs().main = Instant::now();
+    }
+
+    /// Call when Docker answered, whoever asked.
+    pub fn docker_answered(&self, docker: Option<DockerId>) {
+        let mut signs = self.signs();
+        if signs.known.map(|k| k.0) != docker {
+            signs.known = docker.map(|id| (id, Instant::now()));
+        }
+    }
+
+    /// Keep asking Docker for its containers, which costs it next to nothing.
+    pub fn probe_docker(&self, mut client: Client, docker: fn() -> Option<DockerId>, every: u64) {
+        while !sys::stopping() {
+            if let Some(id) = docker() {
+                self.signs().asked = Some((id, Instant::now()));
+                let answer = client.ask(&Query::Containers);
+                if answer.is_ok() {
+                    self.docker_answered(Some(id));
+                }
+                self.signs().asked = None;
+                if answer.is_err_and(|e| e.starts_with(GONE)) {
+                    self.signs().blind = Some(Instant::now());
+                    return;
+                }
+            }
+            nap(every);
+        }
+    }
+
+    /// Returns only when we are asked to stop. Otherwise it ends the program.
+    pub fn watch(&self, writer: Sender<Hang>) {
+        let mut checked = Instant::now();
+        while !sys::stopping() {
+            std::thread::sleep(Duration::from_secs(1));
+            let now = Instant::now();
+            let signs = *self.signs();
+            if let Some(hang) = signs.hanging(now, checked) {
+                self.giving_up.store(true, SeqCst);
+                let _ = writer.send(hang);
+                self.finish_note();
+                // The main thread saves the history and ends us. If it cannot, end without that.
+                sys::stop();
+                std::thread::sleep(SAVE_TIME);
+                std::process::exit(0);
+            }
+            checked = now;
+        }
+    }
+
+    /// A thread of its own, because the flash drive may hang as well. It exists from the start,
+    /// because a server in trouble may not allow new ones.
+    pub fn write_note(&self, hangs: Receiver<Hang>, switch: &OffSwitch) {
+        for hang in hangs {
+            let result = switch.set(hang as u8);
+            self.noted.store(true, SeqCst);
+            // Not `eprintln`, which would panic if nobody reads the log any more.
+            let _ = writeln!(
+                std::io::stderr(),
+                "switched itself off, because something did not respond for 90 seconds: {hang:?} {result:?}"
+            );
+        }
+    }
+
+    /// Call before ending: if we are giving up, the note must not get lost. Waits 5 s at most.
+    pub fn finish_note(&self) {
+        for _ in 0..50 {
+            if !self.giving_up.load(SeqCst) || self.noted.load(SeqCst) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod tests {
+    use super::*;
+    use crate::docker;
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+
+    const ONE: DockerId = (1, 0, 0);
+    const TWO: DockerId = (2, 0, 0);
+
+    /// Second by second: `asked`, `known` and `main`.
+    fn gives_up(
+        state: impl Fn(u64) -> (Option<(DockerId, u64)>, Option<(DockerId, u64)>, u64),
+    ) -> Option<(u64, Hang)> {
+        let start = Instant::now();
+        let at = |second| start + Duration::from_secs(second);
+        (1..1000).find_map(|second| {
+            let (asked, known, main) = state(second);
+            let signs = Signs {
+                main: at(main),
+                asked: asked.map(|(id, t)| (id, at(t))),
+                known: known.map(|(id, t)| (id, at(t))),
+                blind: None,
+            };
+            Some((second, signs.hanging(at(second), at(second - 1))?))
+        })
+    }
+
+    #[test]
+    fn only_ninety_seconds_without_any_answer_count() {
+        let known = Some((ONE, 0));
+        assert_eq!(gives_up(|s| (None, known, s)), None);
+        let silent = gives_up(|s| (Some((ONE, 5)), known, s));
+        assert_eq!(silent, Some((95, Hang::Docker)));
+        // Slow again and again, but it does answer.
+        let slow = |s| s - s % 89;
+        assert_eq!(gives_up(|s| (Some((ONE, slow(s))), known, slow(s))), None);
+        let stuck = gives_up(|s| (None, known, s.min(100)));
+        assert_eq!(stuck, Some((190, Hang::Ourselves)));
+    }
+
+    #[test]
+    fn every_docker_counts_only_from_its_first_answer_on() {
+        assert_eq!(gives_up(|s| (Some((ONE, 0)), None, s)), None);
+        // Restarted between two questions, without us seeing it go.
+        assert_eq!(gives_up(|s| (Some((TWO, 0)), Some((ONE, 0)), s)), None);
+        // The other connection got the first answer, after a long start.
+        let started = gives_up(|s| (Some((TWO, 0)), (s >= 300).then_some((TWO, 300)), s));
+        assert_eq!(started, Some((390, Hang::Docker)));
+    }
+
+    #[test]
+    fn a_server_that_does_not_let_us_run_counts_too() {
+        let start = Instant::now();
+        let after = |seconds| start + Duration::from_secs(seconds);
+        let signs = Signs {
+            main: start,
+            asked: Some((ONE, start)),
+            known: Some((ONE, start)),
+            blind: None,
+        };
+        assert_eq!(signs.hanging(after(89), start), None);
+        // Nothing else could answer us meanwhile either.
+        assert_eq!(signs.hanging(after(90), start), Some(Hang::Server));
+    }
+
+    #[test]
+    fn losing_the_connection_for_asking_docker_counts_as_our_own_failure() {
+        let guard = Guard::default();
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        drop(theirs);
+        guard.probe_docker(Client::new(ours), || Some(ONE), 0);
+        let mut signs = *guard.signs();
+        let end = signs.blind.unwrap() + LIMIT;
+        signs.main = end;
+        assert_eq!(signs.hanging(end - Duration::from_secs(1), end), None);
+        assert_eq!(signs.hanging(end, end), Some(Hang::Ourselves));
+    }
+
+    #[test]
+    fn questions_and_answers_are_noted() {
+        let guard = Arc::new(Guard::default());
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let shared = guard.clone();
+        std::thread::spawn(move || shared.probe_docker(Client::new(ours), || Some(ONE), 0));
+        let mut to = theirs.try_clone().unwrap();
+        let mut question = || {
+            let mut wire = [0; docker::WIRE_LEN];
+            theirs.read_exact(&mut wire).unwrap();
+            assert_eq!(Query::decode(&wire), Some(Query::Containers));
+            let signs = *guard.signs();
+            assert_eq!(signs.asked.unwrap().0, ONE);
+            signs.known
+        };
+        let mut answer = |status: u8, body: &str| {
+            let size = (body.len() as u32).to_le_bytes();
+            to.write_all(&[&[status], &size[..], body.as_bytes()].concat())
+                .unwrap();
+        };
+        assert_eq!(question(), None);
+        answer(1, "connection refused");
+        assert_eq!(question(), None);
+        answer(0, "HTTP/1.0 200 OK\r\n\r\n[]");
+        let first = question();
+        assert_eq!(first.unwrap().0, ONE);
+        // Neither an error nor another answer changes since when it is known.
+        answer(0, "HTTP/1.0 500 Oops\r\n\r\nsorry");
+        assert_eq!(question(), first);
+        answer(0, "HTTP/1.0 200 OK\r\n\r\n[]");
+        assert_eq!(question(), first);
+    }
+
+    #[test]
+    fn an_end_waits_for_the_note() {
+        let path = std::env::temp_dir().join(format!("usagelens-note-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir(&path).unwrap();
+        let switch = OffSwitch::open(&path).unwrap();
+        let guard = Guard::default();
+        guard.finish_note(); // nothing to wait for
+        guard.giving_up.store(true, SeqCst);
+        std::thread::scope(|threads| {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            threads.spawn(|| guard.write_note(receiver, &switch));
+            threads.spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                sender.send(Hang::Ourselves).unwrap();
+            });
+            guard.finish_note();
+            assert!(OffSwitch::open(&path).is_err());
+        });
+        std::fs::remove_dir_all(&path).unwrap();
+    }
+}

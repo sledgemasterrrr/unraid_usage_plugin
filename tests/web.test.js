@@ -84,5 +84,6 @@ test('only a POST carries the token, and it is not in the address', async () => 
 
 test('errors from the server and unreadable answers are reported', async () => {
   await assert.rejects(load(answers({ error: 'Not running.' })).api('/status'), /Not running/);
+  await assert.rejects(load(answers({ error: 'Switched off.', off: true })).api('/status'), e => e.off === true);
   await assert.rejects(load(async () => ({ json: async () => { throw new Error('x'); } })).api('/status'), /unreadable/);
 });

@@ -88,24 +88,66 @@ impl Cache {
     }
 }
 
+/// Whether Usage Lens may start: "0", or a number that says why not. Only that one character ever
+/// changes, so an interrupted write cannot leave anything half-done. The service script removes
+/// the file when somebody switches Usage Lens on again.
+pub struct OffSwitch(File);
+
+const SWITCH: &[u8; 25] = b"Usage Lens off switch: 0\n";
+const SWITCH_AT: usize = SWITCH.len() - 2;
+
+impl OffSwitch {
+    /// Open or create `off-switch.txt`. Must run before the lock-down.
+    pub fn open(dir: &Path) -> io::Result<Self> {
+        let path = dir.join("off-switch.txt");
+        let (file, len) = open_plain(&path)?;
+        let mut text = vec![0; len.min(SWITCH.len() as u64 + 1) as usize];
+        file.read_exact_at(&mut text, 0)?;
+        if SWITCH.starts_with(&text) {
+            // New, or cut off while it was new.
+            if text.len() < SWITCH.len() {
+                file.write_all_at(SWITCH, 0)?;
+                file.sync_all()?;
+            }
+            return Ok(Self(file));
+        }
+        if let Some(reason @ b'1'..=b'3') = text.get(SWITCH_AT).copied() {
+            text[SWITCH_AT] = b'0';
+            if text == SWITCH {
+                return Err(io::Error::other(format!(
+                    "Usage Lens switched itself off ({}). Choose Yes in its settings to start it again",
+                    char::from(reason)
+                )));
+            }
+        }
+        Err(refuse(&path, "does not look like a Usage Lens file"))
+    }
+
+    pub fn set(&self, reason: u8) -> io::Result<()> {
+        self.0.write_all_at(&[b'0' + reason], SWITCH_AT as u64)?;
+        self.0.sync_all()
+    }
+}
+
 fn unpack(packed: &[u8]) -> Option<Vec<u8>> {
     miniz_oxide::inflate::decompress_to_vec_with_limit(packed, MAX_UNPACKED).ok()
 }
 
-/// Open one of our own files, or create it `size` bytes long. This runs as root, so anything
-/// that is not certainly ours is refused and left exactly as it is.
+fn refuse(path: &Path, why: &str) -> io::Error {
+    io::Error::other(format!(
+        "{} {why}; it was not touched. Move it away to continue",
+        path.display()
+    ))
+}
+
+/// Open or create a plain file. Also returns its size. This runs as root, so anything that is
+/// not certainly ours is refused and left exactly as it is.
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
-fn open_own(path: &Path, magic: [u8; 8], size: u64) -> io::Result<File> {
+fn open_plain(path: &Path) -> io::Result<(File, u64)> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let refuse = |why: &str| {
-        io::Error::other(format!(
-            "{} {why}; it was not touched. Move it away to continue",
-            path.display()
-        ))
-    };
     let folder = path.parent().unwrap_or(Path::new("/"));
     if !std::fs::symlink_metadata(folder)?.is_dir() {
-        return Err(refuse("is not in a real folder"));
+        return Err(refuse(path, "is not in a real folder"));
     }
     let mut options = std::fs::OpenOptions::new();
     options
@@ -120,20 +162,27 @@ fn open_own(path: &Path, magic: [u8; 8], size: u64) -> io::Result<File> {
     };
     let meta = file.metadata()?;
     if !meta.is_file() || meta.nlink() != 1 {
-        return Err(refuse("is not a plain file"));
+        return Err(refuse(path, "is not a plain file"));
     }
+    Ok((file, meta.len()))
+}
+
+/// Open one of our own files, or create it `size` bytes long.
+#[allow(clippy::disallowed_methods)]
+fn open_own(path: &Path, magic: [u8; 8], size: u64) -> io::Result<File> {
+    let (file, len) = open_plain(path)?;
     // The name of the format is the first thing written, so only a file that was cut off
     // before that is empty, and an empty file holds nothing that could be lost.
-    if meta.len() == 0 {
+    if len == 0 {
         file.write_all_at(&magic, 0)?;
     } else {
         let mut head = [0; 8];
         let read = file.read_exact_at(&mut head, 0);
-        if read.is_err() || head != magic || (size > 0 && meta.len() > size) {
-            return Err(refuse("does not look like a Usage Lens file"));
+        if read.is_err() || head != magic || (size > 0 && len > size) {
+            return Err(refuse(path, "does not look like a Usage Lens file"));
         }
     }
-    if size > 0 && meta.len() < size {
+    if size > 0 && len < size {
         file.set_len(size)?;
         file.sync_all()?;
     }
@@ -274,6 +323,38 @@ mod tests {
             assert_eq!(store.load(), None);
             assert!(store.save(b"x").unwrap());
         }
+    }
+
+    #[test]
+    fn the_off_switch_stays_until_somebody_removes_it() {
+        let dir = dir("off");
+        let path = dir.join("off-switch.txt");
+        let read = || std::fs::read_to_string(&path).unwrap();
+        for begun in ["", "Usage Le", "Usage Lens off switch: 0"] {
+            std::fs::write(&path, begun).unwrap();
+            for _ in 0..2 {
+                OffSwitch::open(&dir).unwrap();
+                assert_eq!(read(), "Usage Lens off switch: 0\n");
+            }
+        }
+        let switch = OffSwitch::open(&dir).unwrap();
+        switch.set(2).unwrap();
+        assert!(OffSwitch::open(&dir).is_err());
+        assert_eq!(read(), "Usage Lens off switch: 2\n");
+        for foreign in [
+            "Usage Lens off switch: 0\nand more",
+            "Usage Lens off switch: 1\0",
+            "Usage Lens off switch: 4\n",
+            "Usage Lens off switch: 1",
+            "hello",
+        ] {
+            std::fs::write(&path, foreign).unwrap();
+            assert!(OffSwitch::open(&dir).is_err());
+            assert_eq!(read(), foreign);
+        }
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("/dev/null", &path).unwrap();
+        assert!(OffSwitch::open(&dir).is_err());
     }
 
     #[test]

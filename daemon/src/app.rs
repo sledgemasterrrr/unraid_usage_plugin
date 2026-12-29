@@ -4,6 +4,7 @@ use crate::broker::{self, Client};
 use crate::config::{Config, Schedule};
 use crate::diagnose::diagnose;
 use crate::docker::{self, Query, Trouble};
+use crate::guard::Guard;
 use crate::history::{History, Range};
 use crate::library::{self, Scans};
 use crate::model::*;
@@ -111,6 +112,7 @@ pub struct App {
     pub roots: Roots,
     pub started: Time,
     state: Mutex<State>,
+    pub guard: Guard,
     /// What needs the disks now: [`PARITY`], [`MOVER`], both or nothing.
     hold: AtomicU8,
     /// 0 = none, 1 = awake disks, 2 = all disks.
@@ -126,7 +128,7 @@ pub fn now() -> Time {
 }
 
 /// Sleep in short steps so a stop request is noticed within a second.
-fn nap(seconds: u64) {
+pub(crate) fn nap(seconds: u64) {
     for _ in 0..seconds {
         if sys::stopping() {
             return;
@@ -149,6 +151,7 @@ impl App {
                 history,
                 ..State::default()
             }),
+            guard: Guard::default(),
             hold: AtomicU8::new(0),
             scan_request: AtomicU8::new(0),
             docker_job: AtomicU8::new(IDLE),
@@ -198,6 +201,7 @@ impl App {
         let mut next_flush = now() + flush_secs;
         let up = Instant::now();
         while !sys::stopping() {
+            self.guard.alive();
             let now = now();
             // A clock set backwards must not silence us until it catches up.
             next_sample = next_sample.min(now + SAMPLE_SECS);
@@ -551,7 +555,7 @@ impl App {
     pub fn run_docker(&self, mut client: Client) {
         let mut plan = DockerPlan::new(Instant::now());
         while !sys::stopping() {
-            if !broker::docker_present() {
+            if broker::docker_id().is_none() {
                 self.docker_step(ASKED, IDLE);
                 self.state().docker = DockerState {
                     offline: Some("Docker is not running.".into()),
@@ -606,7 +610,10 @@ impl App {
     }
 
     fn list_containers(&self, client: &mut Client) -> Result<(), String> {
+        let docker = broker::docker_id();
         let mut containers = docker::parse_containers(&client.ask(&Query::Containers)?)?;
+        // From here on it may be made to work, so the guard must know it.
+        self.guard.docker_answered(docker);
         let mut state = self.state();
         for c in &mut containers {
             let before = state.docker.containers.iter().find(|old| old.id == c.id);

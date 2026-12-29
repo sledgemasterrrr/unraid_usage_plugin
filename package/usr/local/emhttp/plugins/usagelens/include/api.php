@@ -30,7 +30,9 @@ if (strlen($line) > 8000) {
 }
 $socket = @stream_socket_client('unix:///var/run/usagelens/usagelens.sock', $errno, $error, 2);
 if ($socket === false) {
-    fail('the background service is not running.');
+    require_once __DIR__ . '/off.php';
+    $off = usagelens_off();
+    exit(json_encode($off ? ['error' => $off[0], 'off' => true] : ['error' => 'the background service is not running.']));
 }
 stream_set_timeout($socket, 15);
 fwrite($socket, $line);

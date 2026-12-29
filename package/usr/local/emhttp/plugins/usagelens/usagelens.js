@@ -280,7 +280,7 @@
     try {
       status = await api('/status'); setOffsets(status.offsets); drawHead(); return true;
     } catch (e) {
-      head.replaceChildren(note('Usage Lens is not answering: ', e.message, ' It runs while the array is started. ', h('a', { href: '/Settings/UsageLensSettings' }, 'Open settings')));
+      head.replaceChildren(note(e.off ? e.message + ' To start it again, choose Yes in its settings. ' : `Usage Lens is not answering: ${e.message} It runs while the array is started. `, h('a', { href: '/Settings/UsageLensSettings' }, 'Open settings')));
       body.replaceChildren(); status = null; return false;
     }
   }

@@ -54,6 +54,7 @@ Usage Lens is an Unraid plugin that shows what is using your storage, which cont
 | Point out what you could clean up | Delete, move, rename or change your files |
 | Ask Docker for sizes and settings | Start, stop, update or remove containers |
 | Leave sleeping disks asleep, unless you ask otherwise | Scan your disks all day |
+| Switch itself off if the server or Docker stops responding for 90 seconds | Start again by itself after that |
 | Keep its history on your own server | Send anything to the internet |
 
 ## Install
@@ -78,7 +79,8 @@ Totals start counting when you install it. There is no history from before that.
 - **The Linux kernel enforces it.** When it starts, the program gives up root and asks the kernel to block every call that could change or delete files or start programs. This cannot be undone while it runs.
 - **It tests its own lock.** If the test fails, it does not start.
 - **Docker is kept apart.** A separate process talks to Docker. It cannot open files, and its small, reviewed code knows only six fixed read requests. The kernel cannot check that last part, because it does not understand Docker requests.
-- **It writes only its own files:** two small history files, and the last scan results, which it keeps in RAM.
+- **It writes only its own files:** two small history files, a note if it switched itself off, and the last scan results, which it keeps in RAM.
+- **It gives up before it gets in the way.** If Docker, the server or Usage Lens itself does not respond for 90 seconds, it ends, says why on its page, and stays off, also after a reboot or an update. Choose **Yes** under **Settings > Usage Lens** to start it again. It cannot tell who caused the problem, only that there is one. A request Docker is already working on may still take a while to finish.
 
 One limit to know: like every Unraid plugin, its install and service scripts run as root. They touch only Usage Lens files.
 

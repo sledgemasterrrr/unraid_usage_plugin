@@ -32,5 +32,5 @@ This repository is public: no personal details, server names or real file names,
 
 `docs/ARCHITECTURE.md` explains the design and why. `daemon/src/`: `sandbox.rs` the lock, `broker.rs` the only code that talks
 to Docker, `scan.rs` walks folders, `telemetry.rs` measures traffic, `history.rs` and `store.rs` keep totals, `diagnose.rs`
-finds problems, `api.rs` answers the page. `package/` is copied to the server as it is.
+finds problems, `guard.rs` ends us when something hangs, `api.rs` answers the page. `package/` is copied to the server as it is.
 Facts about Unraid are in `.agents/skills/unraid-plugin/SKILL.md`. Do not guess about Unraid; check its source.
