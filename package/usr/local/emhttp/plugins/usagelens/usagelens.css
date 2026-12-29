@@ -25,8 +25,9 @@
 .ul button:focus-visible, .ul [tabindex]:focus-visible, .ul input:focus-visible, .ul select:focus-visible { outline: 2px solid var(--ul-a); outline-offset: 1px; }
 .ul button[aria-pressed=true], .ul button[aria-selected=true] { background: var(--ul-a); border-color: var(--ul-a); color: #fff; }
 .ul button:disabled { opacity: .5; cursor: default; }
-.ul input, .ul select { all: revert; box-sizing: border-box; font: inherit; font-size: 13px; height: 31px; margin: 0; padding: 4px 8px; min-width: 0; max-width: 100%; width: auto; border: 1px solid var(--ul-line); border-radius: 6px; background: var(--ul-surface); color: var(--ul-text); }
+.ul input, .ul select { all: revert; box-sizing: border-box; font: inherit; font-size: 13px; height: 31px; margin: 0; padding: 4px 8px; min-width: 0; max-width: 100%; width: auto; border: 1px solid var(--ul-line); border-radius: 6px; background: var(--ul-surface); color: var(--ul-text); color-scheme: light; }
 .ul.ul-dark input, .ul.ul-dark select { color-scheme: dark; }
+.ul input::placeholder { color: var(--ul-muted); opacity: 1; }
 .ul label { display: inline-flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--ul-muted); }
 .ul-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .ul-row.ul-end { align-items: flex-end; }

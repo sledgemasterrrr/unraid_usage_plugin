@@ -40,3 +40,10 @@ Started: 2026-12-28
   - Two people can hold a lock-free path at once: any clean-up of shared files needs the lock, also in the error path.
   - Ubuntu's older shellcheck reports SC2317 where newer versions report SC2329.
 ---
+## 2026-12-28 - US-003, US-004 (looking at the pages)
+- Every page and the tile were viewed with sample data in the theme that had not been checked yet.
+- Found and fixed: white calendar icons on the light tile, unreadable hint text in the dark search form.
+- Files changed: usagelens.css
+- **Learnings for future iterations:**
+  - Unraid's own styles leak into inputs. Set color-scheme and ::placeholder for both themes, not only for dark.
+---
