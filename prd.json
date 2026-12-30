@@ -337,8 +337,8 @@
         "CI is green on the commit"
       ],
       "priority": 20,
-      "passes": false,
-      "notes": ""
+      "passes": true,
+      "notes": "Checked on commit 5c7edd0, CI included. In CI a runaway loop in the group got 3.0 s of processor time in 6 s; a program that took all memory was ended together with Usage Lens, and nothing else was. With 79 containers under these limits Usage Lens needed at most 96 MB and 11 threads and was slowed down for 33 ms at most, even while measuring all of them. Groups of others stayed as they were, and without control groups it starts and the page says it is not limited. Both badges were seen in a light and a dark theme with test data. Codex: RELEASE after five rounds; the only change since then is in a test. Not checked: a real server (US-011)."
     },
     {
       "id": "US-022",
@@ -355,8 +355,8 @@
         "CI is green on the commit"
       ],
       "priority": 21,
-      "passes": false,
-      "notes": ""
+      "passes": true,
+      "notes": "Checked on commit 5c7edd0, CI included. On a real btrfs Docker with 79 containers, a scan paused when Docker got slow and went on afterwards; measuring all of them took 165 s and Docker answered within 29 ms meanwhile. Overloaded processors, short memory, a busy spinning disk, giving up after waiting too long (with a shorter time than the 5 minutes) and the slow container are covered by unit tests only. A paused scan and a paused measurement were seen in a light and a dark theme with test data. Codex: RELEASE after five rounds; the only change since then is in a test. Not checked: a real server (US-011)."
     },
     {
       "id": "US-023",
@@ -371,8 +371,8 @@
         "CI is green on the commit"
       ],
       "priority": 22,
-      "passes": false,
-      "notes": ""
+      "passes": true,
+      "notes": "Checked on commit 5c7edd0, CI included. In CI, killed during a scan it refused to start again; stopped during a scan or killed at rest, it started. Starting after Yes is covered as well, but the settings page itself was only run with stand-ins for Unraid (tests/pages.php). Not tried: cutting the power of a real machine. Codex: RELEASE after five rounds; the only change since then is in a test. Not checked: a real server (US-011)."
     },
     {
       "id": "US-024",
@@ -386,8 +386,8 @@
         "CI is green on the commit"
       ],
       "priority": 23,
-      "passes": false,
-      "notes": ""
+      "passes": true,
+      "notes": "Checked on commit 5c7edd0, CI included. tests/pages.php runs the bridge against an answer that arrives in drops, and it gives up in time; tests/web.test.js runs the real page scripts and shows that background requests never overlap and that an answer that never comes is given up. The tile was seen in a light theme only after the last change of its script, which changed nothing visible. Codex: RELEASE after five rounds; the only change since then is in a test. Not checked: a real server (US-011)."
     }
   ]
 }
